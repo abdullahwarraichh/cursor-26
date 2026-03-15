@@ -314,6 +314,57 @@
     z-index:100; box-shadow:0 4px 20px rgba(0,0,0,0.4);
   }
 
+  /* ═══ Diagnosis Card ═══ */
+  .diagnosis-card {
+    background:var(--bg-card); border:1px solid var(--border-subtle);
+    border-left:3px solid var(--accent-purple);
+    border-radius:10px; padding:14px 14px 12px;
+    max-width:96%; align-self:flex-start;
+  }
+  .diag-label {
+    font-size:10px; font-weight:500; color:var(--accent-purple);
+    text-transform:uppercase; letter-spacing:0.08em;
+    display:block; margin-bottom:8px;
+  }
+  .diag-intent {
+    font-size:13px; color:var(--text-primary); line-height:1.45;
+    margin-bottom:10px; font-weight:400;
+  }
+  .diag-insights { display:flex; flex-direction:column; gap:4px; margin-bottom:10px; }
+  .diag-insight-item {
+    font-size:11px; color:var(--accent-amber);
+    background:rgba(251,191,36,0.08); border-radius:4px;
+    padding:4px 8px; line-height:1.4;
+  }
+  .diag-steps { display:flex; flex-direction:column; gap:4px; margin-bottom:12px; }
+  .diag-step {
+    display:flex; gap:8px; font-size:12px;
+    color:var(--text-secondary); line-height:1.4; align-items:flex-start;
+  }
+  .diag-step-num {
+    color:var(--accent-purple); font-weight:600;
+    flex-shrink:0; min-width:14px; font-size:11px; padding-top:1px;
+  }
+  .diag-actions { display:flex; gap:6px; justify-content:flex-end; }
+  .diag-btn-cancel {
+    padding:0 12px; height:28px; border-radius:6px;
+    border:1px solid var(--border-subtle); background:transparent;
+    color:var(--text-secondary); font-size:11px; font-weight:500;
+    font-family:'Outfit',sans-serif; cursor:pointer; transition:all 0.15s;
+  }
+  .diag-btn-cancel:hover { background:rgba(255,255,255,0.04); color:var(--text-primary); }
+  .diag-btn-execute {
+    padding:0 16px; height:28px; border-radius:6px; border:none;
+    background:var(--accent-purple); color:#fff;
+    font-size:11px; font-weight:500; font-family:'Outfit',sans-serif;
+    cursor:pointer; transition:background 0.15s,transform 0.1s;
+    display:flex; align-items:center; gap:5px;
+  }
+  .diag-btn-execute svg { width:10px; height:10px; flex-shrink:0; }
+  .diag-btn-execute:hover { background:#6b59de; }
+  .diag-btn-execute:active { transform:scale(0.96); }
+  #text-input:disabled,#btn-send:disabled,#btn-mic:disabled { opacity:0.35; cursor:not-allowed; }
+
   /* ═══ Suggestion Chips ═══ */
   #suggestions-orb {
     display:flex; flex-direction:column; align-items:center; gap:6px;
@@ -408,6 +459,67 @@
     border:1px solid rgba(124,106,239,0.06); flex-shrink:0;
   }
   @keyframes shimmer { 0%{background-position:200% 0} 100%{background-position:-200% 0} }
+
+  /* ═══ ONBOARDING OVERLAY ═══ */
+  #onboarding-overlay {
+    position:absolute; inset:0; z-index:50;
+    background:var(--bg-deep); border-radius:16px;
+    display:flex; align-items:flex-start; justify-content:center;
+    overflow-y:auto; overflow-x:hidden;
+  }
+  #onboarding-overlay.hidden { display:none; }
+  #onboarding-content {
+    width:100%; padding:28px 24px 24px;
+    display:flex; flex-direction:column; gap:16px;
+  }
+  #onboarding-eyebrow {
+    font-size:10px; font-weight:500; color:var(--accent-purple);
+    text-transform:uppercase; letter-spacing:0.1em;
+  }
+  #onboarding-title {
+    font-size:18px; font-weight:500; color:var(--text-primary);
+    line-height:1.3; margin-top:-8px;
+  }
+  #onboarding-sub {
+    font-size:12px; color:var(--text-secondary); line-height:1.55;
+    font-weight:300; margin-top:-8px;
+  }
+  #onboarding-form { display:flex; flex-direction:column; gap:10px; }
+  .ob-row { display:flex; gap:10px; }
+  .ob-row .ob-field { flex:1; }
+  .ob-field { display:flex; flex-direction:column; gap:4px; }
+  .ob-field label {
+    font-size:10px; font-weight:500; color:var(--text-secondary);
+    text-transform:uppercase; letter-spacing:0.06em;
+  }
+  .ob-field input, .ob-field textarea {
+    background:var(--bg-input); border:1px solid var(--border-subtle);
+    border-radius:7px; padding:8px 10px;
+    color:var(--text-primary); font-size:12px;
+    font-family:'Outfit',sans-serif; font-weight:400;
+    outline:none; transition:border-color 0.15s; resize:none; width:100%;
+  }
+  .ob-field input::placeholder, .ob-field textarea::placeholder { color:var(--text-muted); }
+  .ob-field input:focus, .ob-field textarea:focus { border-color:var(--border-glow); }
+  .ob-field textarea { min-height:60px; line-height:1.5; }
+  #onboarding-actions {
+    display:flex; gap:8px; justify-content:flex-end; margin-top:4px;
+  }
+  #ob-skip {
+    padding:0 16px; height:32px; border-radius:7px;
+    border:1px solid var(--border-subtle); background:transparent;
+    color:var(--text-secondary); font-size:12px; font-weight:500;
+    font-family:'Outfit',sans-serif; cursor:pointer; transition:all 0.15s;
+  }
+  #ob-skip:hover { background:rgba(255,255,255,0.04); color:var(--text-primary); }
+  #ob-save {
+    padding:0 20px; height:32px; border-radius:7px; border:none;
+    background:var(--accent-purple); color:#fff;
+    font-size:12px; font-weight:500; font-family:'Outfit',sans-serif;
+    cursor:pointer; transition:background 0.15s,transform 0.1s;
+  }
+  #ob-save:hover { background:#6b59de; }
+  #ob-save:active { transform:scale(0.97); }
 </style>
 </head>
 <body>
@@ -427,6 +539,43 @@
   <div id="app">
     <canvas id="ambient-canvas"></canvas>
     <div id="dot-grid"></div>
+
+    <!-- ═══ ONBOARDING OVERLAY ═══ -->
+    <div id="onboarding-overlay" class="hidden">
+      <div id="onboarding-content">
+        <div id="onboarding-eyebrow">First launch</div>
+        <h2 id="onboarding-title">Let me get to know you</h2>
+        <p id="onboarding-sub">A few details help me give smarter, proactive help — or skip and start right away.</p>
+        <div id="onboarding-form">
+          <div class="ob-row">
+            <div class="ob-field">
+              <label>Your name</label>
+              <input type="text" id="ob-name" placeholder="e.g. Sarah" autocomplete="off">
+            </div>
+            <div class="ob-field">
+              <label>Timezone</label>
+              <input type="text" id="ob-timezone" placeholder="e.g. EST, UTC+5" autocomplete="off">
+            </div>
+          </div>
+          <div class="ob-field">
+            <label>Role</label>
+            <input type="text" id="ob-role" placeholder="e.g. Product manager" autocomplete="off">
+          </div>
+          <div class="ob-field">
+            <label>Company</label>
+            <input type="text" id="ob-company" placeholder="e.g. Acme Inc." autocomplete="off">
+          </div>
+          <div class="ob-field">
+            <label>Anything I should know?</label>
+            <textarea id="ob-about" placeholder="e.g. I'm focused on growth, meetings are usually in SF..."></textarea>
+          </div>
+        </div>
+        <div id="onboarding-actions">
+          <button id="ob-skip">Skip for now</button>
+          <button id="ob-save">Save &amp; start</button>
+        </div>
+      </div>
+    </div>
 
     <div id="header">
       <div id="header-left">
@@ -1126,22 +1275,163 @@ function hideActionPreview(){
 }
 
 let _sending = false;
-async function sendMessage(text){
-  if(!text||!text.trim())return;text=text.trim();
-  if(_sending){console.log('[panel] Already sending, queued');return;}
-  _sending=true;
-  addMessage('user',text);showTyping();setOrbState('thinking');
-  try{
-    const r=await window.aiAssistant.sendMessage(text);hideTyping();window.aiAssistant.showPanel();
-    if(r.ok){addMessage('assistant',r.reply.text);speak(r.reply.text);if(r.reply.actionPreview)showActionPreview(r.reply.actionPreview);}
-    else{setOrbState('idle');addMessage('assistant','Something went wrong. Try again.');speak('Something went wrong. Try again.');}
-  }catch(e){hideTyping();setOrbState('idle');addMessage('assistant','Connection error. Is the app running?');}
-  finally{_sending=false;setOrbState('idle');}
+let _diagCardEl = null; // current diagnosis card wrapper
+
+// Lock/unlock the input controls
+function setInputLocked(locked) {
+  textInput.disabled = locked;
+  sendBtn.disabled = locked;
+  document.getElementById('btn-mic').disabled = locked;
+  textInput.placeholder = locked ? 'Analysing…' : 'Ask something…';
+}
+
+// HTML-escape helper for card content
+function _esc(s) {
+  return String(s).replace(/&/g,'&amp;').replace(/</g,'&lt;').replace(/>/g,'&gt;');
+}
+
+// Dismiss the diagnosis card (user cancelled)
+function dismissDiagnosisCard() {
+  if (_diagCardEl) {
+    const el = _diagCardEl; _diagCardEl = null;
+    gsap.to(el, {opacity:0, y:-6, duration:0.18, ease:'power2.in', onComplete:()=>el.remove()});
+  }
+  setInputLocked(false);
+  window.aiAssistant.cancelPrepare();
+}
+
+// Build diagnosis card DOM node
+function buildDiagnosisCard(text, diag) {
+  const card = document.createElement('div');
+  card.className = 'diagnosis-card';
+
+  let html = '<span class="diag-label">Plan ready</span>';
+
+  if (diag.intent) html += `<div class="diag-intent">${_esc(diag.intent)}</div>`;
+
+  if (diag.insights && diag.insights.length > 0) {
+    html += '<div class="diag-insights">';
+    diag.insights.forEach(i => { html += `<div class="diag-insight-item">⚠ ${_esc(i)}</div>`; });
+    html += '</div>';
+  }
+
+  if (diag.steps && diag.steps.length > 0) {
+    html += '<div class="diag-steps">';
+    diag.steps.forEach((s, i) => {
+      html += `<div class="diag-step"><span class="diag-step-num">${i+1}.</span><span>${_esc(s)}</span></div>`;
+    });
+    html += '</div>';
+  }
+
+  html += `<div class="diag-actions">
+    <button class="diag-btn-cancel">Cancel</button>
+    <button class="diag-btn-execute">
+      <svg viewBox="0 0 12 12" fill="currentColor"><polygon points="2,1 11,6 2,11"/></svg>Execute
+    </button>
+  </div>`;
+  card.innerHTML = html;
+
+  card.querySelector('.diag-btn-cancel').addEventListener('click', () => dismissDiagnosisCard());
+  card.querySelector('.diag-btn-execute').addEventListener('click', () => _executePlan(text, diag.planText));
+
+  return card;
+}
+
+// Execute the pre-planned task
+async function _executePlan(text, planText) {
+  if (_diagCardEl) {
+    const el = _diagCardEl; _diagCardEl = null;
+    gsap.to(el, {opacity:0, y:-4, duration:0.15, ease:'power2.in', onComplete:()=>el.remove()});
+  }
+  if (_sending) return;
+  _sending = true;
+  showTyping('Executing…'); setOrbState('thinking');
+  try {
+    const r = await window.aiAssistant.sendMessage(text, planText);
+    hideTyping(); window.aiAssistant.showPanel();
+    if (r.ok) {
+      addMessage('assistant', r.reply.text);
+      speak(r.reply.text);
+      if (r.reply.actionPreview) showActionPreview(r.reply.actionPreview);
+    } else {
+      addMessage('assistant', 'Something went wrong. Try again.');
+    }
+  } catch (e) {
+    hideTyping();
+    addMessage('assistant', 'Connection error. Is the app running?');
+  } finally {
+    _sending = false;
+    setOrbState('idle');
+  }
+}
+
+// Main entry: two-phase flow — show diagnosis card, then execute on user confirm
+async function sendMessage(text) {
+  if (!text || !text.trim()) return;
+  text = text.trim();
+  if (_sending || _diagCardEl) return;
+
+  addMessage('user', text);
+  setInputLocked(true);
+  setOrbState('thinking');
+  showTyping('Analysing your screen…');
+
+  let diag;
+  try {
+    const r = await window.aiAssistant.prepareTask(text);
+    hideTyping();
+
+    if (!r.ok) {
+      setInputLocked(false);
+      await _executePlan(text, null);
+      return;
+    }
+    diag = r.result;
+  } catch (e) {
+    hideTyping();
+    setInputLocked(false);
+    setOrbState('idle');
+    addMessage('assistant', 'Connection error. Is the app running?');
+    return;
+  }
+
+  // If planner needs clarification — ask, don't show card
+  const askMatch = diag.planText && diag.planText.match(/^ASK:\s*(.+)/im);
+  if (askMatch) {
+    setInputLocked(false);
+    addMessage('assistant', askMatch[1].trim());
+    setOrbState('idle');
+    window.aiAssistant.cancelPrepare();
+    return;
+  }
+
+  // Show diagnosis card with intent + insights + steps + Execute button
+  if (panelMode === 'orb') expandToPanel();
+  if (!hasMessages) {
+    hasMessages = true;
+    emptyStateEl.style.display = 'none';
+    suggestionsEmptyEl.innerHTML = '';
+    if (currentSuggestions.length > 0) renderSuggestions(currentSuggestions, suggestionsPanelEl);
+  }
+
+  const card = buildDiagnosisCard(text, diag);
+  const wrapper = document.createElement('div');
+  wrapper.className = 'msg-group assistant';
+  wrapper.appendChild(card);
+  _diagCardEl = wrapper;
+  messagesEl.appendChild(wrapper);
+  gsap.fromTo(wrapper, {opacity:0, y:12}, {opacity:1, y:0, duration:0.28, ease:'power3.out',
+    onComplete:()=>messagesEl.scrollTop=messagesEl.scrollHeight});
+  messagesEl.scrollTop = messagesEl.scrollHeight;
+  setOrbState('idle');
+  // Input stays locked — user must press Execute or Cancel
 }
 async function confirmAction(){if(!currentActionId)return;const id=currentActionId;hideActionPreview();await window.aiAssistant.confirmAction(id);}
 function cancelConfirmation(){if(!currentActionId)return;const id=currentActionId;hideActionPreview();window.aiAssistant.cancelAction(id);}
 function clearChat(){
   messagesEl.innerHTML='';hideActionPreview();window.aiAssistant.clearHistory();
+  if (_diagCardEl) { _diagCardEl = null; window.aiAssistant.cancelPrepare(); }
+  setInputLocked(false);
   hasMessages = false;
   emptyStateEl.style.display = '';
   if (currentSuggestions.length > 0) {
@@ -1185,6 +1475,8 @@ window.aiAssistant.onFocusLost(()=>startAutoClose());
 window.aiAssistant.onPanelReset(() => {
   resetToOrb();
   setOrbState('idle');
+  if (_diagCardEl) { _diagCardEl = null; window.aiAssistant.cancelPrepare(); }
+  setInputLocked(false);
 });
 
 window.aiAssistant.onConfirmationRequest(preview=>{
@@ -1354,6 +1646,51 @@ resetToOrb = function() {
 
 // IPC handler for suggestions
 window.aiAssistant.onSuggestionsUpdate(suggestions => updateSuggestions(suggestions));
+
+// ═══════════════════════════════════════════════════════════════
+// ONBOARDING
+// ═══════════════════════════════════════════════════════════════
+const onboardingOverlay = document.getElementById('onboarding-overlay');
+
+function hideOnboarding() {
+  gsap.to(onboardingOverlay, {
+    opacity:0, scale:0.96, duration:0.2, ease:'power2.in',
+    onComplete:() => onboardingOverlay.classList.add('hidden'),
+  });
+}
+
+document.getElementById('ob-skip').addEventListener('click', hideOnboarding);
+
+document.getElementById('ob-save').addEventListener('click', async () => {
+  const data = {
+    name: document.getElementById('ob-name').value.trim(),
+    role: document.getElementById('ob-role').value.trim(),
+    company: document.getElementById('ob-company').value.trim(),
+    timezone: document.getElementById('ob-timezone').value.trim(),
+    about: document.getElementById('ob-about').value.trim(),
+  };
+  // Drop empty keys so we don't overwrite with blanks
+  for (const key of Object.keys(data)) { if (!data[key]) delete data[key]; }
+  await window.aiAssistant.saveProfile(data);
+  hideOnboarding();
+});
+
+async function checkAndShowOnboarding() {
+  try {
+    const profile = await window.aiAssistant.getProfile();
+    const isEmpty = !profile.name && !profile.role && !profile.company && !profile.about;
+    if (isEmpty) {
+      expandToPanel();
+      onboardingOverlay.classList.remove('hidden');
+      gsap.fromTo(onboardingOverlay,
+        { opacity:0, scale:0.96 },
+        { opacity:1, scale:1, duration:0.3, ease:'power3.out' }
+      );
+    }
+  } catch { /* non-fatal */ }
+}
+
+setTimeout(checkAndShowOnboarding, 300);
 </script>
 </body>
 </html>

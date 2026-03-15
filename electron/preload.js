@@ -1,8 +1,14 @@
 const { contextBridge, ipcRenderer } = require('electron');
 
 contextBridge.exposeInMainWorld('aiAssistant', {
-  sendMessage: (text) =>
-    ipcRenderer.invoke('send-message', { text }),
+  sendMessage: (text, prePlan) =>
+    ipcRenderer.invoke('send-message', { text, prePlan: prePlan || null }),
+
+  prepareTask: (text) =>
+    ipcRenderer.invoke('prepare-task', { text }),
+
+  cancelPrepare: () =>
+    ipcRenderer.send('cancel-prepare'),
 
   confirmAction: (actionId) =>
     ipcRenderer.invoke('confirm-action', { actionId }),
@@ -73,4 +79,10 @@ contextBridge.exposeInMainWorld('aiAssistant', {
 
   getWindowPosition: () =>
     ipcRenderer.sendSync('get-window-position'),
+
+  getProfile: () =>
+    ipcRenderer.invoke('get-profile'),
+
+  saveProfile: (data) =>
+    ipcRenderer.invoke('save-profile', data),
 });

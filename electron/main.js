@@ -192,11 +192,17 @@ function computeDisplayConfig() {
   const displayWidth = Math.round(physicalWidth * downscale);
   const displayHeight = Math.round(physicalHeight * downscale);
 
-  // Scale factors: API coords → physical coords
+  // Scale factors: API coords → physical coords (for Windows SetCursorPos)
   const scaleX = physicalWidth / displayWidth;
   const scaleY = physicalHeight / displayHeight;
 
-  return { physicalWidth, physicalHeight, displayWidth, displayHeight, scaleX, scaleY };
+  // Scale factors: API coords → logical/point coords (for macOS cliclick)
+  // cliclick uses logical coordinates (points), not physical pixels.
+  // On a 2x Retina display: logical = physical / 2, so clickScaleX = width / displayWidth
+  const clickScaleX = width / displayWidth;
+  const clickScaleY = height / displayHeight;
+
+  return { physicalWidth, physicalHeight, displayWidth, displayHeight, scaleX, scaleY, clickScaleX, clickScaleY, scaleFactor };
 }
 
 // ---------------------------------------------------------------------------
@@ -260,11 +266,11 @@ function hideAssistantWindow() {
 
 // --- IPC Handlers ---
 
-ipcMain.handle('send-message', async (_event, { text }) => {
+ipcMain.handle('send-message', async (_event, { text, prePlan }) => {
   try {
     agentRunning = true;
     if (suggestionEngine) suggestionEngine.agentBusy = true;
-    const reply = await agent.chat(text);
+    const reply = await agent.chat(text, prePlan ? { prePlan } : {});
     if (suggestionEngine) { suggestionEngine.agentBusy = false; suggestionEngine.clearCache(); }
     return { ok: true, reply };
   } catch (err) {
@@ -274,6 +280,22 @@ ipcMain.handle('send-message', async (_event, { text }) => {
   } finally {
     agentRunning = false;
   }
+});
+
+ipcMain.handle('prepare-task', async (_event, { text }) => {
+  try {
+    if (suggestionEngine) suggestionEngine.agentBusy = true;
+    const result = await agent.prepareTask(text);
+    return { ok: true, result };
+  } catch (err) {
+    console.error('prepareTask error:', err);
+    // Don't set agentBusy = false here — execute will handle it, or cancel-prepare will
+    return { ok: false, error: err.message };
+  }
+});
+
+ipcMain.on('cancel-prepare', () => {
+  if (suggestionEngine) suggestionEngine.agentBusy = false;
 });
 
 ipcMain.on('use-suggestion', async (_event, text) => {
@@ -360,6 +382,31 @@ ipcMain.on('collapse-panel', () => {
   const cx = bounds.x + Math.round(bounds.width / 2);
   const newX = Math.round(cx - ORB_WINDOW_W / 2);
   mb.window.setBounds({ x: newX, y: bounds.y, width: ORB_WINDOW_W, height: ORB_WINDOW_H });
+});
+
+// User profile read/write
+const PROFILE_PATH = path.join(__dirname, '../data/user-profile.json');
+
+ipcMain.handle('get-profile', () => {
+  const fs = require('fs');
+  try {
+    return JSON.parse(fs.readFileSync(PROFILE_PATH, 'utf-8'));
+  } catch {
+    return {};
+  }
+});
+
+ipcMain.handle('save-profile', (_event, data) => {
+  const fs = require('fs');
+  try {
+    let profile = {};
+    try { profile = JSON.parse(fs.readFileSync(PROFILE_PATH, 'utf-8')); } catch { /* first run */ }
+    Object.assign(profile, data);
+    fs.writeFileSync(PROFILE_PATH, JSON.stringify(profile, null, 2));
+    return { ok: true };
+  } catch (err) {
+    return { ok: false, error: err.message };
+  }
 });
 
 // Whisper API fallback for voice transcription

@@ -14,12 +14,30 @@ const { exec, execSync } = require('child_process');
 // ---------------------------------------------------------------------------
 
 let _hasCliclick = false;
-try {
-  execSync('which cliclick', { stdio: 'pipe' });
-  _hasCliclick = true;
-  console.log('[computer-macos] cliclick found — using for mouse control');
-} catch {
-  console.warn('[computer-macos] cliclick not found. Mouse clicks will use AppleScript (less precise).');
+let _cliclickPath = '';
+const _CLICLICK_CANDIDATES = [
+  '/opt/homebrew/bin/cliclick',   // Apple Silicon homebrew
+  '/usr/local/bin/cliclick',      // Intel homebrew
+  '/opt/local/bin/cliclick',      // MacPorts
+];
+for (const candidate of _CLICLICK_CANDIDATES) {
+  try {
+    execSync(`${candidate} p`, { stdio: 'pipe', timeout: 1000 });
+    _cliclickPath = candidate;
+    _hasCliclick = true;
+    console.log(`[computer-macos] cliclick found at ${candidate} — using for mouse control`);
+    break;
+  } catch { /* try next */ }
+}
+if (!_hasCliclick) {
+  // Fallback: try PATH-based which
+  try {
+    const p = execSync('which cliclick', { stdio: 'pipe', encoding: 'utf8' }).trim();
+    if (p) { _cliclickPath = p; _hasCliclick = true; }
+  } catch { /* not found */ }
+}
+if (!_hasCliclick) {
+  console.warn('[computer-macos] cliclick not found. Mouse clicks will use AppleScript (much less precise).');
   console.warn('[computer-macos] Install with: brew install cliclick');
 }
 
@@ -154,7 +172,7 @@ class Computer {
     const rx = Math.round(x), ry = Math.round(y);
     console.log(`[computer-macos] leftClick(${rx}, ${ry}) via ${_hasCliclick ? 'cliclick' : 'AppleScript'}`);
     if (_hasCliclick) {
-      execSync(`cliclick c:${rx},${ry}`, { timeout: 3000, stdio: 'pipe' });
+      execSync(`${_cliclickPath} c:${rx},${ry}`, { timeout: 3000, stdio: 'pipe' });
     } else {
       // AppleScript fallback — less precise but functional
       runOsascriptMultiline(`
@@ -168,7 +186,7 @@ end tell`);
     this._validateCoords(x, y);
     const rx = Math.round(x), ry = Math.round(y);
     if (_hasCliclick) {
-      execSync(`cliclick rc:${rx},${ry}`, { timeout: 3000, stdio: 'pipe' });
+      execSync(`${_cliclickPath} rc:${rx},${ry}`, { timeout: 3000, stdio: 'pipe' });
     } else {
       runOsascriptMultiline(`
 tell application "System Events"
@@ -191,7 +209,7 @@ end tell`);
     this._validateCoords(x, y);
     const rx = Math.round(x), ry = Math.round(y);
     if (_hasCliclick) {
-      execSync(`cliclick dc:${rx},${ry}`, { timeout: 3000, stdio: 'pipe' });
+      execSync(`${_cliclickPath} dc:${rx},${ry}`, { timeout: 3000, stdio: 'pipe' });
     } else {
       runOsascriptMultiline(`
 tell application "System Events"
@@ -206,7 +224,7 @@ end tell`);
     this._validateCoords(x, y);
     const rx = Math.round(x), ry = Math.round(y);
     if (_hasCliclick) {
-      execSync(`cliclick m:${rx},${ry}`, { timeout: 3000, stdio: 'pipe' });
+      execSync(`${_cliclickPath} m:${rx},${ry}`, { timeout: 3000, stdio: 'pipe' });
     } else {
       // AppleScript mouse move is very limited
       console.warn('[computer-macos] mouseMove without cliclick is a no-op');
@@ -218,7 +236,25 @@ end tell`);
     if (_hasCliclick) {
       const sx = Math.round(startX), sy = Math.round(startY);
       const ex = Math.round(endX), ey = Math.round(endY);
-      execSync(`cliclick dd:${sx},${sy} du:${ex},${ey}`, { timeout: 5000, stdio: 'pipe' });
+      // Smooth drag: move to start → press → glide in steps → release
+      // Native apps like Tableau need incremental moves to register a drag properly
+      const STEPS = 8;
+      const delay = (ms) => new Promise((r) => setTimeout(r, ms));
+
+      execSync(`${_cliclickPath} m:${sx},${sy}`, { timeout: 3000, stdio: 'pipe' });
+      await delay(80);
+      execSync(`${_cliclickPath} dd:${sx},${sy}`, { timeout: 3000, stdio: 'pipe' });
+      await delay(60);
+
+      for (let i = 1; i <= STEPS; i++) {
+        const ix = Math.round(sx + (ex - sx) * (i / STEPS));
+        const iy = Math.round(sy + (ey - sy) * (i / STEPS));
+        execSync(`${_cliclickPath} m:${ix},${iy}`, { timeout: 3000, stdio: 'pipe' });
+        await delay(40);
+      }
+
+      await delay(80);
+      execSync(`${_cliclickPath} du:${ex},${ey}`, { timeout: 3000, stdio: 'pipe' });
     } else {
       console.warn('[computer-macos] leftClickDrag without cliclick is unsupported');
     }
@@ -229,7 +265,7 @@ end tell`);
     // Move mouse to position first, then scroll
     if (_hasCliclick) {
       const rx = Math.round(x), ry = Math.round(y);
-      execSync(`cliclick m:${rx},${ry}`, { timeout: 3000, stdio: 'pipe' });
+      execSync(`${_cliclickPath} m:${rx},${ry}`, { timeout: 3000, stdio: 'pipe' });
     }
     // Use AppleScript for scroll — cliclick doesn't support scroll
     const scrollDir = (direction === 'up' || direction === 'left') ? amount : -amount;
@@ -356,7 +392,7 @@ end tell`);
   getCursorPosition() {
     if (_hasCliclick) {
       try {
-        const output = execSync('cliclick p', { timeout: 2000, encoding: 'utf8', stdio: 'pipe' }).trim();
+        const output = execSync(`${_cliclickPath} p`, { timeout: 2000, encoding: 'utf8', stdio: 'pipe' }).trim();
         // Output format: "x,y"
         const [x, y] = output.split(',').map(Number);
         if (Number.isFinite(x) && Number.isFinite(y)) {
