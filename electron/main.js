@@ -33,10 +33,16 @@ const path = require('path');
 const { menubar } = require('menubar');
 const Agent = require('../src/agent');
 const Computer = require('../src/computer');
-const browser = require('../src/browser');
+const USE_MCP = process.env.USE_MCP_BROWSER === '1';
+const browser = USE_MCP ? require('../src/mcp-browser') : require('../src/browser');
 const { loadCalibration, runCalibration, validateCalibration } = require('../src/calibration');
+const SuggestionEngine = require('../src/suggestions');
 
-const ORB_WINDOW_SIZE = 200;
+// Target long edge for downscaled screenshots (Anthropic recommends 1024x768 max)
+const TARGET_LONG_EDGE = 1024;
+
+const ORB_WINDOW_W = 220;
+const ORB_WINDOW_H = 310;
 const PANEL_WIDTH = 360;
 const PANEL_HEIGHT = 480;
 
@@ -44,7 +50,10 @@ let mb = null;
 let agent = null;
 let computer = null;
 let calibration = null;
+let suggestionEngine = null;
+let displayConfig = null;
 let isQuitting = false;
+let agentRunning = false;
 
 // Single instance lock
 const gotLock = app.requestSingleInstanceLock();
@@ -52,9 +61,7 @@ if (!gotLock) {
   app.quit();
 } else {
   app.on('second-instance', () => {
-    if (mb && mb.window) {
-      mb.showWindow();
-    }
+    showAssistantWindow();
   });
 }
 
@@ -167,32 +174,87 @@ function sendToRenderer(channel, data) {
   }
 }
 
-// --- Screenshot (Tier 3 fallback) ---
+// ---------------------------------------------------------------------------
+// Display config — compute once at startup
+// ---------------------------------------------------------------------------
+
+function computeDisplayConfig() {
+  const primaryDisplay = screen.getPrimaryDisplay();
+  const { width, height } = primaryDisplay.size;
+  const scaleFactor = primaryDisplay.scaleFactor || 1;
+
+  const physicalWidth = Math.round(width * scaleFactor);
+  const physicalHeight = Math.round(height * scaleFactor);
+
+  // Downscale: fit within TARGET_LONG_EDGE maintaining aspect ratio
+  const longEdge = Math.max(physicalWidth, physicalHeight);
+  const downscale = TARGET_LONG_EDGE / longEdge;
+  const displayWidth = Math.round(physicalWidth * downscale);
+  const displayHeight = Math.round(physicalHeight * downscale);
+
+  // Scale factors: API coords → physical coords
+  const scaleX = physicalWidth / displayWidth;
+  const scaleY = physicalHeight / displayHeight;
+
+  return { physicalWidth, physicalHeight, displayWidth, displayHeight, scaleX, scaleY };
+}
+
+// ---------------------------------------------------------------------------
+// Screenshot — capture and downscale for computer-use API
+// ---------------------------------------------------------------------------
 
 async function captureScreen() {
   try {
-    const primaryDisplay = screen.getPrimaryDisplay();
-    const { width, height } = primaryDisplay.size;
-    const scaleFactor = primaryDisplay.scaleFactor || 1;
+    if (!displayConfig) {
+      displayConfig = computeDisplayConfig();
+    }
+
+    // Capture at full physical resolution
     const sources = await desktopCapturer.getSources({
       types: ['screen'],
-      thumbnailSize: { width: Math.round(width * scaleFactor), height: Math.round(height * scaleFactor) },
+      thumbnailSize: { width: displayConfig.physicalWidth, height: displayConfig.physicalHeight },
     });
     if (sources.length === 0) return { ok: false, error: 'No screen sources' };
-    const thumb = sources[0].thumbnail;
-    const imgSize = thumb.getSize();
-    console.log(`[screenshot] display: ${width}x${height} logical, scaleFactor=${scaleFactor}, thumbnail: ${imgSize.width}x${imgSize.height}`);
-    const jpeg = thumb.toJPEG(50);
+
+    // Downscale to target display dimensions
+    const resized = sources[0].thumbnail.resize({
+      width: displayConfig.displayWidth,
+      height: displayConfig.displayHeight,
+    });
+    const jpeg = resized.toJPEG(50);
+
     return {
       ok: true,
       data: jpeg.toString('base64'),
       mediaType: 'image/jpeg',
-      scaleFactor,
-      logicalWidth: width,
-      logicalHeight: height,
     };
   } catch (err) {
     return { ok: false, error: err.message };
+  }
+}
+
+// ---------------------------------------------------------------------------
+// Window show/hide — single source of truth (bypasses menubar's state)
+// ---------------------------------------------------------------------------
+
+function showAssistantWindow() {
+  if (!mb || !mb.window || mb.window.isDestroyed()) return;
+  mb.window.show();
+  console.log('[window] show');
+}
+
+function hideAssistantWindow() {
+  if (!mb || !mb.window || mb.window.isDestroyed()) return;
+  mb.window.hide();
+  console.log('[window] hide');
+  // Reset to orb mode
+  sendToRenderer('focus-lost');
+  sendToRenderer('panel-reset');
+  const bounds = mb.window.getBounds();
+  if (bounds.width !== ORB_WINDOW_W || bounds.height !== ORB_WINDOW_H) {
+    const cx = bounds.x + Math.round(bounds.width / 2);
+    const newX = Math.round(cx - ORB_WINDOW_W / 2);
+    mb.window.setBounds({ x: newX, y: bounds.y, width: ORB_WINDOW_W, height: ORB_WINDOW_H });
   }
 }
 
@@ -200,16 +262,27 @@ async function captureScreen() {
 
 ipcMain.handle('send-message', async (_event, { text }) => {
   try {
+    agentRunning = true;
+    if (suggestionEngine) suggestionEngine.agentBusy = true;
     const reply = await agent.chat(text);
+    if (suggestionEngine) { suggestionEngine.agentBusy = false; suggestionEngine.clearCache(); }
     return { ok: true, reply };
   } catch (err) {
+    if (suggestionEngine) suggestionEngine.agentBusy = false;
     console.error('Agent error:', err);
     return { ok: false, error: err.message };
+  } finally {
+    agentRunning = false;
   }
 });
 
+ipcMain.on('use-suggestion', async (_event, text) => {
+  // Handled in renderer — the renderer calls sendMessage() directly.
+  // This IPC exists for extensibility (e.g., analytics).
+});
+
 ipcMain.on('hide-overlay', () => {
-  if (mb) mb.hideWindow();
+  hideAssistantWindow();
 });
 
 ipcMain.on('clear-history', () => {
@@ -217,9 +290,9 @@ ipcMain.on('clear-history', () => {
 });
 
 ipcMain.on('show-panel', () => {
-  // showInactive — NEVER steal focus from the target app
+  // showInactive — keep visible but don't steal focus from target app
   if (mb && mb.window && !mb.window.isDestroyed()) {
-    mb.window.showInactive();
+    if (!mb.window.isVisible()) mb.window.showInactive();
   }
 });
 
@@ -228,9 +301,26 @@ ipcMain.on('set-tray-state', (_event, state) => {
 });
 
 // Blur overlay — release focus so keystrokes land in target app
+// Note: we just lower z-order, don't call blur() which could re-trigger issues
 ipcMain.on('blur-overlay', () => {
   if (mb && mb.window && !mb.window.isDestroyed()) {
-    mb.window.blur();
+    mb.window.setAlwaysOnTop(false);
+  }
+});
+
+// Window dragging (manual drag from renderer)
+ipcMain.on('move-window', (_event, deltaX, deltaY) => {
+  if (mb && mb.window && !mb.window.isDestroyed()) {
+    const [x, y] = mb.window.getPosition();
+    mb.window.setPosition(x + deltaX, y + deltaY);
+  }
+});
+
+ipcMain.on('get-window-position', (event) => {
+  if (mb && mb.window && !mb.window.isDestroyed()) {
+    event.returnValue = mb.window.getPosition();
+  } else {
+    event.returnValue = [0, 0];
   }
 });
 
@@ -268,8 +358,8 @@ ipcMain.on('collapse-panel', () => {
   if (!mb || !mb.window || mb.window.isDestroyed()) return;
   const bounds = mb.window.getBounds();
   const cx = bounds.x + Math.round(bounds.width / 2);
-  const newX = Math.round(cx - ORB_WINDOW_SIZE / 2);
-  mb.window.setBounds({ x: newX, y: bounds.y, width: ORB_WINDOW_SIZE, height: ORB_WINDOW_SIZE });
+  const newX = Math.round(cx - ORB_WINDOW_W / 2);
+  mb.window.setBounds({ x: newX, y: bounds.y, width: ORB_WINDOW_W, height: ORB_WINDOW_H });
 });
 
 // Whisper API fallback for voice transcription
@@ -315,8 +405,8 @@ app.whenReady().then(async () => {
     preloadWindow: true,
     showDockIcon: false,
     browserWindow: {
-      width: ORB_WINDOW_SIZE,
-      height: ORB_WINDOW_SIZE,
+      width: ORB_WINDOW_W,
+      height: ORB_WINDOW_H,
       resizable: false,
       frame: false,
       transparent: true,
@@ -332,6 +422,36 @@ app.whenReady().then(async () => {
     },
   });
 
+  // -----------------------------------------------------------------------
+  // Take over window management from menubar.
+  // The menubar library tracks _isVisible internally and auto-hides on blur.
+  // This causes state desync because we also show/hide the window directly.
+  // Fix: remove menubar's blur listener + tray click handler, manage ourselves.
+  // -----------------------------------------------------------------------
+
+  mb.on('after-create-window', () => {
+    if (!mb.window) return;
+
+    // 1. Kill menubar's blur → auto-hide behavior
+    mb.window.removeAllListeners('blur');
+
+    // 2. Take over tray click — use Electron's isVisible(), not menubar's _isVisible
+    if (mb.tray) {
+      mb.tray.removeAllListeners('click');
+      mb.tray.removeAllListeners('double-click');
+      mb.tray.on('click', () => {
+        if (!mb.window || mb.window.isDestroyed()) return;
+        if (mb.window.isVisible()) {
+          hideAssistantWindow();
+        } else {
+          showAssistantWindow();
+        }
+      });
+    }
+
+    console.log('[startup] Window management: took over from menubar (no auto-hide)');
+  });
+
   mb.on('ready', async () => {
     console.log('[startup] Tray app ready');
 
@@ -339,50 +459,39 @@ app.whenReady().then(async () => {
     computer = new Computer();
     console.log('[startup] Computer control ready');
 
-    // Screen calibration — verify physical cursor positioning
-    try {
-      const primaryDisplay = screen.getPrimaryDisplay();
-      calibration = loadCalibration();
-      calibration = validateCalibration(calibration, primaryDisplay);
-      if (!calibration) {
-        console.log('[startup] Running physical coordinate verification...');
-        calibration = await runCalibration({ screenshotFn: captureScreen });
-        console.log(`[startup] Calibration done: ${calibration.screenshot_width}x${calibration.screenshot_height} physical pixels, max error ${calibration.accuracy.max_error_px}px`);
-      } else {
-        console.log(`[startup] Loaded calibration: ${calibration.screenshot_width}x${calibration.screenshot_height} physical pixels`);
-      }
-    } catch (err) {
-      console.warn('[startup] Calibration failed (continuing without):', err.message);
-    }
+    // Compute display config for computer-use coordinate scaling
+    displayConfig = computeDisplayConfig();
+    console.log(`[startup] Display: ${displayConfig.displayWidth}x${displayConfig.displayHeight} (physical ${displayConfig.physicalWidth}x${displayConfig.physicalHeight}, scale ${displayConfig.scaleX.toFixed(2)}x)`);
 
-    // Try to connect to Chrome CDP — connect only (never launch)
+    // Connect to Chrome (Playwright CDP or MCP depending on USE_MCP_BROWSER)
     let cdpResult = { connected: false, message: 'Skipped' };
     try {
-      cdpResult = await browser.autoConnectOrLaunchChrome();
+      if (USE_MCP) {
+        cdpResult = await browser.autoConnectOrLaunchChrome({ noUsageStatistics: true });
+        console.log(`[startup] Chrome MCP: ${cdpResult.message}`);
+      } else {
+        cdpResult = await browser.autoConnectOrLaunchChrome();
+        console.log(`[startup] Chrome CDP: ${cdpResult.message}`);
+      }
     } catch (err) {
-      console.log('[startup] CDP auto-connect error:', err.message);
+      console.log('[startup] Browser connect error:', err.message);
       cdpResult = { connected: false, message: err.message };
     }
-    console.log(`[startup] Chrome CDP: ${cdpResult.message}`);
 
-    // Init agent
+    // Init agent with computer-use display config
     agent = new Agent({
       browser,
       computer,
       screenshotFn: captureScreen,
+      displayConfig,
       blurOverlayFn: () => {
-        if (mb.window && !mb.window.isDestroyed()) {
-          mb.window.blur();
-        }
-      },
-      hideOverlayFn: () => {
-        if (mb.window && !mb.window.isDestroyed()) {
-          mb.hideWindow();
+        // Lower z-order so the target app is in front, but keep window visible
+        if (mb && mb.window && !mb.window.isDestroyed()) {
+          mb.window.setAlwaysOnTop(false);
         }
       },
       showOverlayFn: () => {
         if (mb && mb.window && !mb.window.isDestroyed()) {
-          mb.showWindow();
           mb.window.showInactive();
         }
       },
@@ -396,28 +505,25 @@ app.whenReady().then(async () => {
       },
     });
 
-    console.log('[startup] Agent ready — hey, ready when you are');
+    console.log('[startup] Agent ready (computer-use API) — hey, ready when you are');
+
+    // Init suggestion engine
+    suggestionEngine = new SuggestionEngine({
+      browser,
+      computer,
+      screenshotFn: captureScreen,
+      onSuggestions: (suggestions) => sendToRenderer('suggestions-update', suggestions),
+    });
+    suggestionEngine.start();
+    console.log('[startup] Suggestion engine started');
 
     // Register hotkey: Ctrl+Shift+Space activates voice
     globalShortcut.register('Ctrl+Shift+Space', () => {
       sendToRenderer('start-listening');
-      // Panel auto-opens when response arrives
     });
-  });
 
-  // On hide: reset to orb mode and collapse window
-  mb.on('hide', () => {
-    sendToRenderer('focus-lost');
-    sendToRenderer('panel-reset');
-    // Collapse window back to orb size
-    if (mb.window && !mb.window.isDestroyed()) {
-      const bounds = mb.window.getBounds();
-      if (bounds.width !== ORB_WINDOW_SIZE || bounds.height !== ORB_WINDOW_SIZE) {
-        const cx = bounds.x + Math.round(bounds.width / 2);
-        const newX = Math.round(cx - ORB_WINDOW_SIZE / 2);
-        mb.window.setBounds({ x: newX, y: bounds.y, width: ORB_WINDOW_SIZE, height: ORB_WINDOW_SIZE });
-      }
-    }
+    // Show the window on startup
+    showAssistantWindow();
   });
 });
 

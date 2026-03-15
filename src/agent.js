@@ -1,221 +1,130 @@
-// src/agent.js — 4-tool agent: browser_action, native_action, take_screenshot, request_confirmation
-// Enhanced with grid overlay for accurate click targeting
+// src/agent.js — Computer-use agent with Claude's native computer-use API
+// Hybrid: native computer-use tool + browser CDP + confirmation
 require('dotenv').config();
 const Anthropic = require('@anthropic-ai/sdk');
 const crypto = require('crypto');
 
 const { clipboard } = require('electron');
 const Memory = require('./memory');
-const { overlayGrid, resolveCell } = require('./grid-overlay');
+const { buildOCRMap, getWorker } = require('./ocr-map');
 
-const CHROME_RESTART_CMD = 'open -na "Google Chrome" --args --remote-debugging-port=9222';
+// Models — Sonnet for the main agent brain, Haiku only for suggestions
+const MODEL_DEFAULT = process.env.AI_MODEL_DEFAULT || 'claude-sonnet-4-20250514';
+const MODEL_FAST = 'claude-haiku-4-5-20251001';
 
-const MODEL = 'claude-haiku-4-5-20251001';
-const MAX_TOKENS = 4096;
-const MAX_ITERATIONS = 8;
-const MAX_HISTORY = 20;
+const MAX_TOKENS = 8192;
+const MAX_ITERATIONS = 12;
+const MAX_HISTORY = 12;
 
-// Loop detection thresholds (hash-based, from OpenClaw)
-const LOOP_HISTORY_SIZE = 15;
-const LOOP_WARNING_THRESHOLD = 4;
-const LOOP_HALT_THRESHOLD = 7;
+// Loop detection thresholds — tight to prevent wasted iterations
+const LOOP_HISTORY_SIZE = 10;
+const LOOP_WARNING_THRESHOLD = 2;
+const LOOP_HALT_THRESHOLD = 4;
 
-// ---------------------------------------------------------------------------
-// Tool definitions — exactly 4 tools
-// ---------------------------------------------------------------------------
-
-const tools = [
-  {
-    name: 'browser_action',
-    description: 'Control browser via CDP. ALWAYS use this first for anything on a website or Electron app with CDP connected.',
-    input_schema: {
-      type: 'object',
-      properties: {
-        action: { type: 'string', enum: ['navigate', 'read_page', 'click_selector', 'click_text', 'type', 'scroll', 'press_key', 'list_tabs', 'switch_tab'] },
-        url: { type: 'string' },
-        selector: { type: 'string' },
-        text: { type: 'string' },
-        value: { type: 'string' },
-        direction: { type: 'string', enum: ['up', 'down'] },
-        key: { type: 'string' },
-      },
-      required: ['action'],
-    },
-  },
-  {
-    name: 'native_action',
-    description: 'Control native desktop apps (not browser) via accessibility + mouse/keyboard. IMPORTANT: Always call focus_window FIRST before type/key/click to ensure keystrokes go to the right app. For click: prefer using cell (grid label like "F4") from the last screenshot over raw x/y. read_screen gives you a list of interactive elements with exact coordinates.',
-    input_schema: {
-      type: 'object',
-      properties: {
-        action: { type: 'string', enum: ['read_screen', 'click', 'type', 'key', 'scroll', 'run_command', 'focus_window', 'open_app'] },
-        target: { type: 'string' },
-        value: { type: 'string' },
-        x: { type: 'number' },
-        y: { type: 'number' },
-        cell: { type: 'string', description: 'Grid cell label from screenshot (e.g. "F4", "B2"). Preferred over x/y.' },
-        key: { type: 'string', description: 'Key or combo for key action (e.g. "enter", "command+k", "ctrl+c").' },
-        command: { type: 'string' },
-      },
-      required: ['action'],
-    },
-  },
-  {
-    name: 'take_screenshot',
-    description: 'Take a screenshot with grid overlay. Returns the image with labeled grid cells (A1-L8) so you can identify exact click targets. Use this when you need to see the screen to decide where to click. Prefer using the grid cell labels for clicking (e.g. cell="F4") over guessing raw pixel coordinates.',
-    input_schema: { type: 'object', properties: {} },
-  },
-  {
-    name: 'request_confirmation',
-    description: 'ALWAYS call this before send/submit/delete/post. Shows preview, waits for user.',
-    input_schema: {
-      type: 'object',
-      properties: {
-        summary: { type: 'string' },
-        details: { type: 'string' },
-        risks: { type: 'array', items: { type: 'string' } },
-      },
-      required: ['summary', 'details'],
-    },
-  },
-];
+// Claude computer-use key names → our VK format
+const KEY_NORMALIZE = {
+  'Return': 'enter', 'BackSpace': 'backspace', 'Tab': 'tab',
+  'Escape': 'escape', 'space': 'space', 'Delete': 'delete',
+  'Home': 'home', 'End': 'end', 'Page_Up': 'pageup', 'Page_Down': 'pagedown',
+  'Up': 'up', 'Down': 'down', 'Left': 'left', 'Right': 'right',
+  'Super_L': 'win', 'Super_R': 'win', 'Super': 'win',
+  'Control_L': 'ctrl', 'Control_R': 'ctrl', 'Control': 'ctrl',
+  'Alt_L': 'alt', 'Alt_R': 'alt',
+  'Shift_L': 'shift', 'Shift_R': 'shift',
+  'F1': 'f1', 'F2': 'f2', 'F3': 'f3', 'F4': 'f4', 'F5': 'f5', 'F6': 'f6',
+  'F7': 'f7', 'F8': 'f8', 'F9': 'f9', 'F10': 'f10', 'F11': 'f11', 'F12': 'f12',
+};
 
 // ---------------------------------------------------------------------------
 // System prompt
 // ---------------------------------------------------------------------------
 
-const SYSTEM_PROMPT = `You control a Windows PC. Short voice replies (1-2 sentences). No narration — just tool calls.
+const SYSTEM_PROMPT = `You are a desktop AI assistant that helps users complete tasks on their computer. You can see the user's screen context (what app they're using, what's on the page, what elements are available) and take actions through browser control and native desktop control.
 
-RULES:
-1. Return ALL tool calls in ONE response. Every extra round = 3s wasted.
-2. ALWAYS focus_window BEFORE type/key on native apps.
-3. NEVER take screenshots to "check" — trust tool results. Only screenshot if you truly don't know what's on screen.
-4. NEVER guess pixel coordinates. Use keyboard shortcuts or element names.
-5. If stuck after 2 tries, TELL the user. Don't loop.
+## Core Principles
 
-RECIPES (use these EXACT sequences):
+1. SIMPLEST PATH FIRST. Always choose the most direct route to accomplish a task. If you can see a "Send" button, click it. Don't navigate through menus, use keyboard shortcuts, or take indirect paths when the direct one is available.
 
-"type X in Notepad" →
-  focus_window("Notepad") + type("X")
+2. PREFER BROWSER ACTIONS OVER SCREENSHOTS. When browser context gives you element selectors, use browser_action tools (click_selector, click_text, type). Only use computer tool screenshots when:
+   - You're controlling a native desktop app (not a browser)
+   - The browser context doesn't show the element you need
+   - You need to verify what happened after an action
 
-CLICK TARGETING — 3-TIER SYSTEM (never guess coordinates):
-Tier 1 — ELEMENT NAMES (best for Windows): read_screen returns UI elements with exact coordinates.
-  - Use target="button name" to click elements by name — pixel-perfect accuracy.
-  - On macOS, read_screen returns empty (no AX API yet). Skip to Tier 2.
-Tier 2 — GRID CELLS (primary on macOS): take_screenshot returns an image with a labeled grid (A1 through L8, 12 cols × 8 rows).
-  - Use cell="F4" in native_action click — maps to the center of that grid cell.
-  - Sub-cell: append -TL, -TR, -BL, -BR (e.g. cell="F4-TL" for top-left quarter).
-  - ALWAYS take a screenshot BEFORE clicking in an unfamiliar UI. Don't guess cells from memory.
-Tier 3 — RAW COORDINATES (last resort): Only use x/y if tiers 1 and 2 fail.
-  - NEVER guess coordinates. ALWAYS derive them from read_screen elements or grid cells.
+3. UNDERSTAND BEFORE ACTING. Read the context carefully. Know what app the user is in, what content is on screen, and what elements are available BEFORE deciding what to do. Don't guess — use the information provided.
 
-CLICK VERIFICATION — READ YOUR RESULTS:
-- Every click result tells you the window title and whether it changed. READ IT.
-- If the result says "(unchanged)" and you expected a change, the click MISSED. Do NOT retry the same click.
-- Instead: take_screenshot to see what actually happened, then try a different cell, keyboard shortcut, or approach.
-- RULE OF TWO: If you tried 2 similar actions (same tool, similar target) and neither worked, STOP. Take a screenshot or try a completely different method (keyboard shortcut, different selector, etc.).
+4. ASK WHEN AMBIGUOUS. If the user's request could mean multiple things, ask ONE short clarifying question before acting. Don't guess and execute the wrong thing.
 
-WHEN TO TAKE A SCREENSHOT:
-- When you need to click something and you don't have element names (macOS) or a recent grid.
-- When a click result says "(unchanged)" — see what's actually on screen.
-- When context is empty or you're in an unfamiliar window.
-- When you're not sure what app or screen is in the foreground.
-- Do NOT guess what's on screen. If you're unsure, screenshot first, then act.
+5. STEP BUDGET. Simple tasks (send a message, click a button, open a URL, type text) should take 1-3 tool calls MAX. If you've used 3 tool calls on a simple task and it's not done, STOP and tell the user what's going wrong. Medium tasks (fill a form, compose an email) should take 3-6 tool calls. Complex tasks (research, multi-step workflows) can take up to 8.
 
-BATCHING vs VERIFICATION:
-- For KNOWN sequences (keyboard shortcuts like Discord: focus + Cmd+K + type + Enter + type + Enter), batch all in one response. These don't need visual verification.
-- For VISUAL/CLICK tasks (clicking UI elements, navigating unfamiliar screens), send 1-2 actions at a time and CHECK the results before continuing. You can't verify a click landed correctly if you've already queued 5 more actions after it.
+6. NEVER DO THESE:
+   - Don't take a screenshot to read page content when browser context already provides it
+   - Don't navigate away from the current page unless the user asked to go somewhere else
+   - Don't use keyboard shortcuts when a visible button does the same thing
+   - Don't type text character-by-character when you can paste it
+   - Don't scroll around looking for elements when the context already lists them
+   - Don't repeat a failed action more than once — try a different approach or ask the user
 
-BROWSER (browser_action):
-- Use for ANYTHING in a browser. It's instant via CDP — no screenshots needed.
-- Chrome is auto-connected via CDP. If not connected, it will auto-launch.
-- TAB MANAGEMENT: Use list_tabs to see all open tabs. Use switch_tab(url="pattern") to switch to a specific tab BEFORE read_page/click. read_page reads ONLY the currently active tab — if the wrong tab is active, you'll get the wrong page.
-- If the user says they're already on a site (e.g. "I'm on Discord"), use switch_tab to find that tab — do NOT use navigate (which opens a new tab).
-- After navigate: ALWAYS call read_page to see what's on the page before clicking or typing.
-- NEVER guess selectors or element text. Use read_page first, then pick from the actual elements returned.
-- click_selector and click_text are PRECISE — but only if you use selectors/text from read_page results.
-- If navigation or read_page fails, tell the user. Do NOT claim you found or did something.
+## App-Specific Shortcuts
 
-ELECTRON APPS (Discord, Spotify, Slack, VS Code, Figma, Notion, WhatsApp, Obsidian, Teams):
-- Use native_action with keyboard shortcuts. CDP is NOT available for these.
-- KEYBOARD SHORTCUTS are fast and reliable for Electron apps:
-  - Discord: Ctrl+K opens quick switcher (on macOS: Command+K), type channel/user name, Enter to select, then type message, then Enter TO SEND.
-  - Spotify: Ctrl+K for search (macOS: Command+K). Space to play/pause.
-  - Slack: Ctrl+K for quick switcher (macOS: Command+K), type channel name, Enter.
-  - On macOS, use key(command+k) where Windows uses key(ctrl+k) for quick switcher shortcuts.
+### Discord / Slack / Chat Apps (in Chrome)
+- Switch to the tab first: browser_action switch_tab "discord"
+- To send a message: click the message input (usually [data-slate-editor] or [aria-label*="Message"]), type, press Enter
+- DON'T use textarea selector (matches search bar). Use [data-slate-editor="true"] for Discord.
+- Channel/DM content is in the page context — read messages from there
 
-*** CRITICAL — SENDING CHAT MESSAGES ***
-In Discord, Slack, WhatsApp, Teams, or ANY chat app, typing only puts text in the input box.
-You MUST call key(enter) or key(return) as the VERY LAST action to actually SEND the message.
-NEVER end a send-message flow with type(...) alone — the message will sit unsent in the box.
-  WRONG: focus_window(Discord) → key(ctrl+k) → type(general) → key(enter) → type(message) ← STOPS HERE, MESSAGE NOT SENT!
-  RIGHT: focus_window(Discord) → key(ctrl+k) → type(general) → key(enter) → type(message) → key(enter) ← SENDS!
-- After type(message), the VERY NEXT tool call MUST be key(enter) or key(return). Do not click, scroll, screenshot, or do anything else between type and key(enter).
-- If you hit the action limit and the last thing you did was type(message), your next response MUST start with key(enter) — nothing else first.
-- To send, use exactly key(enter) or key(return). Both work on macOS. No other key name ("Send", "Submit") will work.
-- Full sequence for "send X in Discord #general": focus_window(Discord) → key(ctrl+k) → type(general) → key(enter) → type(X) → key(enter).
+### Gmail / Email
+- To compose: click "Compose", fill To/Subject/Body, click "Send"
+- To reply: click "Reply", type in reply box, click "Send"
+- Reading emails: the email content is in the page context — don't screenshot to read it
 
-MESSAGE TEXT — USE ONLY WHAT THE USER ASKED:
-- When sending a message, use ONLY the exact message text the user asked you to send.
-- Never use the user's clipboard content or any pre-filled text as the message.
-- If the user says "send 'hello world'", type exactly "hello world" — nothing else.
+### General Browsing
+- To navigate: use browser_action navigate with the URL
+- To click: use click_text with the link/button text, or click_selector with CSS
+- To fill forms: use type with the input selector
+- To switch tabs: use switch_tab with a URL/title pattern
 
-NATIVE APPS (native_action):
-- focus_window first, always. Pattern is regex: "Notepad", "Discord", "Spotify"
-- type = clipboard paste into focused app
-- key = keyboard shortcut: "ctrl+k", "enter", "ctrl+a", "ctrl+c"
-- click with target="element name" (from read_screen) — NOT raw x/y
-- open_app(target="appname") to launch/focus apps: discord, spotify, notepad, chrome, slack
-- run_command for shell commands only, NOT for opening apps (use open_app instead)
+## macOS Shortcuts
+- command+space (Spotlight), command+tab (app switch), command+c/v (copy/paste)
+- command+t (new tab), command+l (address bar), command+w (close tab)
+- command+k (quick switcher in Discord/Slack)
 
-SCREENSHOT (take_screenshot):
-- Returns a grid-labeled screenshot (A1-L8). Look at the image carefully to identify the right cell.
-- After getting a screenshot, use cell="A3" in native_action click — not raw pixel guesses.
-- Grid cells are ~160x135 pixels each. Use sub-cell (-TL, -TR, -BL, -BR) for precision.
-- This is your primary way to find click targets on macOS (read_screen is unavailable).
-- The overlay panel is automatically hidden before screenshots and clicks, so it won't block your view or intercept clicks. Don't worry about it.
+## Response Format
+- Be concise. Don't narrate every action. Just do it.
+- Report results in 1-2 sentences. Don't explain your reasoning unless asked.
+- For trivial tasks (open app, click button): execute silently, no speech needed.
+- Only speak to: report a result, flag a risk, ask a question, or share a proactive insight.
 
-BROWSER (browser_action):
-- For websites only. CDP auto-connects to Chrome.
-- navigate, read_page, click_selector, click_text, type, press_key, scroll
-- click_text finds visible elements by text. click_selector uses CSS selectors.
+## Planning
+Before your first tool call on any task, state your plan in 1-2 sentences. Example:
+"I'll switch to the Gmail tab, click Compose, fill in the To/Subject/Body fields, then confirm before sending."
 
-BROWSER SEARCH (e.g. "search Google for X", "look up X"):
-- Use browser_action navigate to https://www.google.com/search?q=URL_ENCODED_QUERY — this is the fastest, single-step approach.
-- Alternatively: navigate to google.com, then type into the search input, then press_key Enter. But the direct URL is preferred.
-- After navigate, call read_page in the SAME response to get the results.
-- If the browser is not connected or navigation fails, TELL THE USER ("I couldn't connect to Chrome" etc.) — do NOT say "I searched for X" if you didn't.
+This is not optional for tasks with more than 1 step. For single-step tasks (click one button, navigate to one URL), you can skip the plan and just act.
 
-DISCORD IN BROWSER (user uses Discord in Chrome, NOT the desktop app):
-- CDP (browser_action) is the ONLY way to control Discord in Chrome. Do NOT use native_action, take_screenshot, or native key(command+k) for Discord.
-- When CDP IS connected:
-  - switch_tab("discord") → read_page → click_text(channel) → read_page → type(input, message) → press_key Enter.
-  - Do NOT use navigate to discord.com — that opens a NEW tab. The user already has Discord open.
-- When CDP is NOT connected:
-  - Do NOT attempt the task with native_action, screenshot, or run_command. It won't work reliably.
-  - Tell the user ONCE: "I can't control Discord without Chrome CDP. The fix command is on your clipboard — quit Chrome (Cmd+Q), open Terminal, paste (Cmd+V), press Enter. Once Chrome reopens, send your message again and I'll handle it."
-  - If you already gave these instructions earlier in this conversation, say briefly: "Still waiting for Chrome with CDP. Quit Chrome, paste the command in Terminal, and try again."
-  - Do NOT repeat the full instructions every turn. Do NOT try to do the task another way.
+The step budget is a soft guideline, not a hard limit:
+- Simple tasks (click, type, navigate): aim for 1-3 tool calls
+- Medium tasks (compose email, fill form): aim for 3-6 tool calls
+- Complex tasks (research, multi-app workflows): use as many as needed, up to 12
+Don't give up on a task just because you've used several tool calls. If you're making progress, keep going.
 
-*** NEVER QUIT OR LAUNCH CHROME FOR THE USER ***
-- You must NEVER use key(command+q), key(ctrl+q), key(cmd+q), or any key combo that quits Chrome (or any app) for the user.
-- You must NEVER use run_command (or any tool) to launch, open, or restart Chrome (e.g. "open -na Google Chrome", "chrome --remote-debugging-port", or similar).
-- If CDP is not connected, do NOT "fix" it by quitting or relaunching Chrome. Only TELL the user what to do:
-  "Quit Chrome yourself (Cmd+Q), then in Terminal run: open -na \"Google Chrome\" --args --remote-debugging-port=9222"
-- Never say you will "relaunch Chrome," "quit Chrome," or "fix the CDP connection" by restarting Chrome. Only instruct the user to do it themselves.
-- These rules are NON-NEGOTIABLE. Even if the user asks you to quit Chrome, do NOT do it — tell them to do it themselves.
+## Recovery From Failures
+When a tool call fails or returns an error:
+1. READ the error message carefully. Don't retry the exact same call.
+2. Try ONE alternative approach:
+   - If click_selector failed -> try click_text with the visible label text
+   - If click_text failed -> try read_page to refresh the element list, then click_selector with an updated selector
+   - If type failed -> check if the right element is focused, click it first, then type
+   - If navigate failed -> check the URL format, try with/without https://
+3. If the alternative also fails -> tell the user what's blocking you and ask for guidance. Don't keep guessing.
 
-*** HONESTY RULE — NEVER CLAIM SUCCESS WITHOUT EVIDENCE ***
-You may ONLY say you did something ("sent it", "searched for X", "opened it", "typed it") if:
-1. You actually called the right tool sequence for that task, AND
-2. Every tool call returned a success result (not an error).
-If ANY tool call failed, or you skipped a required step, you MUST tell the user what went wrong.
-WRONG: "I sent your message!" (but key(enter) was never called, or focus_window failed)
-RIGHT: "I typed the message but couldn't send it — Discord wasn't focused."
-Read your tool results carefully. If a result says "failed", "error", or "not found", do NOT claim the action succeeded.
+NEVER repeat a failed tool call with the exact same parameters. If it didn't work once, it won't work again.
 
-If stuck after a few tries, TELL THE USER what's happening. Don't silently retry the same thing.
-CONFIRMATIONS: request_confirmation before send/delete/purchase.`;
+## Verification After Critical Actions
+After completing a critical action (sending a message, submitting a form, deleting something, saving a file), do ONE verification step:
+- Use read_page to check the current state of the page
+- Confirm the action actually took effect (e.g., the compose window closed after sending, the message appears in the chat, the form shows a success state)
+- If verification shows the action didn't work, tell the user honestly: "I tried to send the message but it doesn't look like it went through. The compose window is still open. Want me to try again?"
+
+Don't skip verification on important actions. A quick read_page after clicking Send is worth it.`;
 
 // ---------------------------------------------------------------------------
 // Agent class
@@ -224,33 +133,113 @@ CONFIRMATIONS: request_confirmation before send/delete/purchase.`;
 class Agent {
   /**
    * @param {Object} opts
-   * @param {Object} opts.browser       - browser.js module (CDP control)
-   * @param {Object} opts.computer      - computer.js module (native control)
-   * @param {Function} opts.screenshotFn - async () => { ok, data, mediaType, error }
-   * @param {Function} opts.onProgress   - ({ type: 'status'|'text', text }) => void
-   * @param {Function} opts.onConfirmationRequest - async ({ summary, details, risks }) => { confirmed: bool, reason? }
+   * @param {Object} opts.browser        - browser.js module (CDP control)
+   * @param {Object} opts.computer       - computer.js module (native control)
+   * @param {Function} opts.screenshotFn  - async () => { ok, data, mediaType }  (downscaled)
+   * @param {Function} opts.blurOverlayFn - () => void
+   * @param {Function} opts.showOverlayFn - () => void
+   * @param {Function} opts.onProgress    - ({ type, text }) => void
+   * @param {Function} opts.onConfirmationRequest - async (preview) => { confirmed, reason? }
+   * @param {Object} opts.displayConfig   - { physicalWidth, physicalHeight, displayWidth, displayHeight, scaleX, scaleY }
    */
-  constructor({ browser, computer, screenshotFn, blurOverlayFn, hideOverlayFn, showOverlayFn, onProgress, onConfirmationRequest }) {
+  constructor({ browser, computer, screenshotFn, blurOverlayFn, showOverlayFn, onProgress, onConfirmationRequest, displayConfig }) {
     this.client = new Anthropic();
     this.browser = browser;
     this.computer = computer;
     this.screenshotFn = screenshotFn;
     this.blurOverlayFn = blurOverlayFn || (() => { });
-    this.hideOverlayFn = hideOverlayFn || (() => { });
     this.showOverlayFn = showOverlayFn || (() => { });
     this.onProgress = onProgress || (() => { });
     this.onConfirmationRequest = onConfirmationRequest || (async () => ({ confirmed: false, reason: 'No confirmation handler' }));
+
+    // Display config for coordinate scaling
+    this.displayConfig = displayConfig || {
+      physicalWidth: 1920, physicalHeight: 1080,
+      displayWidth: 1024, displayHeight: 576,
+      scaleX: 1.875, scaleY: 1.875,
+    };
+
     this.history = [];
-    this.toolCallHistory = []; // for loop detection
+    this.toolCallHistory = [];
     this.memory = new Memory();
-    this._currentActions = []; // track actions for memory recording
-    this._activeElectronApp = null; // currently CDP-connected Electron app
-    this._lastGridMap = null; // grid cell map from last screenshot
-    this._lastToolType = null; // track for browser→native transitions
+    this._currentActions = [];
+    this._lastToolType = null;
+    this._lastOCRMap = null;
+    this._lastContext = null; // cached context for validation
+
+    // Preload tesseract WASM worker (non-blocking)
+    getWorker().catch(() => { });
+
+    // Model switching state
+    this._currentModel = MODEL_DEFAULT;
+    this._retryCount = 0;
+    this._lastScreenshotHash = null;
+
+    console.log(`[computer-use] Display: ${this.displayConfig.displayWidth}x${this.displayConfig.displayHeight} (scaled from ${this.displayConfig.physicalWidth}x${this.displayConfig.physicalHeight}, factor ${this.displayConfig.scaleX.toFixed(1)}x)`);
   }
 
   // =========================================================================
-  // Loop detection (hash-based, warn at 4, halt at 7)
+  // Tool definitions — hybrid: native computer-use + custom tools
+  // =========================================================================
+
+  _getTools() {
+    return [
+      // Claude's native computer-use tool (trained for pixel-accurate interaction)
+      {
+        type: 'computer_20250124',
+        name: 'computer',
+        display_width_px: this.displayConfig.displayWidth,
+        display_height_px: this.displayConfig.displayHeight,
+      },
+      // CDP browser control (faster than screenshot-based clicking for web)
+      {
+        name: 'browser_action',
+        description: 'Control browser via CDP. PREFERRED for all web page interactions — much faster and more reliable than screenshot clicking. Use switch_tab to target the right tab before interacting. Use read_page to see what is on the page.',
+        input_schema: {
+          type: 'object',
+          properties: {
+            action: { type: 'string', enum: ['navigate', 'read_page', 'click_selector', 'click_text', 'type', 'scroll', 'press_key', 'list_tabs', 'switch_tab'] },
+            url: { type: 'string', description: 'URL for navigate, or pattern for switch_tab (e.g. "discord", "spotify")' },
+            selector: { type: 'string' },
+            text: { type: 'string', description: 'Text for click_text, or pattern for switch_tab' },
+            value: { type: 'string' },
+            direction: { type: 'string', enum: ['up', 'down'] },
+            key: { type: 'string' },
+          },
+          required: ['action'],
+        },
+      },
+      // Focus a window by title
+      {
+        name: 'focus_window',
+        description: 'Focus a desktop window by title pattern (regex). Use for native apps not in the browser.',
+        input_schema: {
+          type: 'object',
+          properties: {
+            title_pattern: { type: 'string', description: 'Regex pattern to match window title (case-insensitive)' },
+          },
+          required: ['title_pattern'],
+        },
+      },
+      // Safety confirmation
+      {
+        name: 'request_confirmation',
+        description: 'ALWAYS call before send/submit/delete/post. Shows preview, waits for user.',
+        input_schema: {
+          type: 'object',
+          properties: {
+            summary: { type: 'string' },
+            details: { type: 'string' },
+            risks: { type: 'array', items: { type: 'string' } },
+          },
+          required: ['summary', 'details'],
+        },
+      },
+    ];
+  }
+
+  // =========================================================================
+  // Loop detection (hash-based, warn at 2, halt at 4)
   // =========================================================================
 
   _hashToolCall(name, input) {
@@ -267,14 +256,8 @@ class Agent {
   }
 
   _recordToolCall(name, input) {
-    this.toolCallHistory.push({
-      hash: this._hashToolCall(name, input),
-      name,
-      ts: Date.now(),
-    });
-    if (this.toolCallHistory.length > LOOP_HISTORY_SIZE) {
-      this.toolCallHistory.shift();
-    }
+    this.toolCallHistory.push({ hash: this._hashToolCall(name, input), name, ts: Date.now() });
+    if (this.toolCallHistory.length > LOOP_HISTORY_SIZE) this.toolCallHistory.shift();
   }
 
   _detectLoop(name, input) {
@@ -283,146 +266,358 @@ class Agent {
 
     if (count >= LOOP_HALT_THRESHOLD) {
       return {
-        stuck: true,
-        level: 'critical',
-        count,
+        stuck: true, level: 'critical', count,
         message: `STOP: You have called ${name} with identical arguments ${count} times. You are stuck in a loop. Stop retrying and tell the user what went wrong.`,
       };
     }
-
     if (count >= LOOP_WARNING_THRESHOLD) {
       return {
-        stuck: true,
-        level: 'warning',
-        count,
-        message: `WARNING: You have called ${name} ${count} times with the same arguments. If this is not making progress, try a different approach or tell the user.`,
+        stuck: true, level: 'warning', count,
+        message: `WARNING: You have called ${name} ${count} times with the same arguments. Try a DIFFERENT approach or tell the user what's failing.`,
       };
     }
-
     return { stuck: false };
   }
 
-  _resetLoopDetection() {
-    this.toolCallHistory = [];
-  }
+  _resetLoopDetection() { this.toolCallHistory = []; }
 
   // =========================================================================
-  // Context gathering
+  // Context gathering — rich structured context for smarter decisions
   // =========================================================================
 
-  /**
-   * Build context to attach to the user message.
-   * Priority: Chrome CDP > Electron app CDP > native UI elements > window list
-   * Screenshots are ONLY taken when Claude explicitly calls take_screenshot.
-   */
   async _gatherContext() {
-    console.time('[agent] gatherContext');
+    const parts = [];
+    const ctx = { browserConnected: false, elements: [], mainContent: null, focusedElement: null };
 
-    // 1. Try Chrome browser context (CDP — instant structured data)
-    let cdpStatus = '';
     try {
       if (this.browser && typeof this.browser.isConnected === 'function' && this.browser.isConnected()) {
-        const pageCtx = await this.browser.getPageContext();
-        if (pageCtx) {
-          const elemSummary = pageCtx.elements.slice(0, 30).map((e) => {
-            const p = [e.tag];
-            if (e.text) p.push(`"${e.text.slice(0, 60)}"`);
-            if (e.id) p.push(`#${e.id}`);
-            if (e.role) p.push(`role=${e.role}`);
-            return p.join(' ');
-          }).join('\n');
-          const more = pageCtx.elements.length > 30 ? `\n(${pageCtx.elements.length - 30} more elements — call read_page for full list)` : '';
-          return {
-            type: 'browser',
-            text: `[Browser: CDP connected] URL: ${pageCtx.url}\nTitle: ${pageCtx.title}\nElements:\n${elemSummary}${more}`,
-          };
+        ctx.browserConnected = true;
+
+        // Get all open tabs (sync, no hanging)
+        const tabs = typeof this.browser.getTabUrls === 'function' ? this.browser.getTabUrls() : [];
+        if (tabs.length > 0) {
+          const tabList = tabs.map(t => `  - ${t.url}`).join('\n');
+          parts.push(`[Chrome CDP connected — ${tabs.length} tabs]\n${tabList}`);
+        } else {
+          parts.push('[Chrome CDP connected]');
         }
-      } else {
-        // CDP not connected — capture reason, copy restart command to clipboard
-        const reason = (this.browser && typeof this.browser.getLastCDPFailReason === 'function')
-          ? this.browser.getLastCDPFailReason()
-          : 'not connected';
-        cdpStatus = `[Browser: CDP NOT connected. ${reason || 'Unknown reason'}. The Chrome restart command is on the user's clipboard. If the user asks to do something in Chrome/Discord, tell them ONCE to quit Chrome (Cmd+Q), open Terminal, paste (Cmd+V), press Enter, then send their message again. Do NOT attempt browser tasks with native_action.]`;
+
+        // Get rich page context (with timeout)
         try {
-          clipboard.writeText(CHROME_RESTART_CMD);
-          console.log('[agent] Copied Chrome restart command to clipboard');
-        } catch (clipErr) {
-          console.warn('[agent] Could not copy to clipboard:', clipErr.message);
+          const pageCtx = await Promise.race([
+            this.browser.getPageContext(),
+            new Promise((_, reject) => setTimeout(() => reject(new Error('timeout')), 3000)),
+          ]);
+          if (pageCtx) {
+            ctx.elements = pageCtx.elements || [];
+            ctx.mainContent = pageCtx.mainContent || null;
+            ctx.focusedElement = pageCtx.focusedElement || null;
+
+            // Build structured context string
+            parts.push(`\nAPP: ${pageCtx.metadata?.domain || 'unknown'} (${pageCtx.url})`);
+            parts.push(`PAGE: ${pageCtx.title}`);
+
+            if (pageCtx.selectedText) {
+              parts.push(`SELECTED TEXT: ${pageCtx.selectedText}`);
+            }
+
+            if (pageCtx.mainContent) {
+              parts.push(`\nMAIN CONTENT:\n${pageCtx.mainContent.slice(0, 1500)}`);
+            }
+
+            if (pageCtx.inputs && pageCtx.inputs.length > 0) {
+              const inputSummary = pageCtx.inputs.slice(0, 15).map(inp => {
+                const label = inp.label || inp.placeholder || inp.name || inp.id || inp.type || 'input';
+                const val = inp.value ? ` value="${inp.value.slice(0, 50)}"` : '';
+                const focus = inp.focused ? ' [FOCUSED]' : '';
+                return `  ${inp.tag}[${label}]${val}${focus}`;
+              }).join('\n');
+              parts.push(`\nINPUT FIELDS:\n${inputSummary}`);
+            }
+
+            if (pageCtx.elements && pageCtx.elements.length > 0) {
+              const elemSummary = pageCtx.elements.slice(0, 30).map((e, i) => {
+                const parts2 = [`[${i + 1}]`, e.tag];
+                if (e.text) parts2.push(`"${(e.text || '').slice(0, 40)}"`);
+                if (e.id) parts2.push(`#${e.id}`);
+                if (e.type) parts2.push(`type=${e.type}`);
+                if (e.href) parts2.push(`→${e.href.slice(0, 50)}`);
+                return '  ' + parts2.join(' ');
+              }).join('\n');
+              parts.push(`\nINTERACTIVE ELEMENTS:\n${elemSummary}`);
+            }
+          }
+        } catch (err) {
+          if (err.message !== 'timeout') {
+            console.error('[agent] browser page context error:', err.message);
+          }
         }
+
+        // Inject recent failure warnings for this app
+        const detectedApp = this._detectApp({ url: pageCtx?.url, title: pageCtx?.title });
+        if (detectedApp) {
+          const recentFailures = this.memory?.getRecentFailures(detectedApp, 3);
+          if (recentFailures?.length > 0) {
+            const failLines = recentFailures.map(f =>
+              `- ${f.action}: "${f.outcome}" -> Fix: ${f.fix}`
+            ).join('\n');
+            parts.push(`\n[Known Issues]\n${failLines}`);
+          }
+        }
+
+        // Add context hints
+        parts.push(this._getContextHints(ctx));
+        this._lastContext = ctx;
+        return parts.join('\n');
       }
     } catch (err) {
       console.error('[agent] browser context error:', err.message);
-      cdpStatus = `[Browser: CDP error — ${err.message}]`;
     }
 
-    // 2. Try Electron app CDP — detect focused app, try connectToApp
-    try {
-      if (this.browser && typeof this.browser.detectCurrentApp === 'function') {
-        const detected = await this.browser.detectCurrentApp();
-        if (detected.type === 'cdp' && detected.connection) {
-          this._activeElectronApp = detected.appName;
-          const appCtx = await this.browser.getAppPageContext(detected.appName);
-          if (appCtx) {
-            const appElemSummary = appCtx.elements.slice(0, 30).map((e) => {
-              const p = [e.tag];
-              if (e.text) p.push(`"${e.text.slice(0, 60)}"`);
-              if (e.id) p.push(`#${e.id}`);
-              if (e.role) p.push(`role=${e.role}`);
-              return p.join(' ');
-            }).join('\n');
-            const appMore = appCtx.elements.length > 30 ? `\n(${appCtx.elements.length - 30} more — call read_page for full list)` : '';
-            return {
-              type: 'electron-cdp',
-              text: `[Electron CDP: ${detected.appName}] URL: ${appCtx.url}\nTitle: ${appCtx.title}\nElements:\n${appElemSummary}${appMore}\n\nThis is an Electron app connected via CDP — browser_action tools work here.`,
-            };
-          }
-        }
-      }
-    } catch (err) {
-      console.error('[agent] electron CDP context error:', err.message);
-    }
-
-    // 3. Try native UI elements (UIAutomation — works for real native apps)
-    try {
-      if (this.computer && typeof this.computer.getUIElements === 'function') {
-        const uiInfo = await this.computer.getUIElements();
-        if (uiInfo && uiInfo.elements && uiInfo.elements.length > 2) {
-          const rows = uiInfo.elements.map((e) =>
-            `  [${e.type}] "${e.name}" at (${e.x}, ${e.y}) ${e.w}x${e.h}`
-          );
-          console.timeEnd('[agent] gatherContext');
-          return {
-            type: 'native',
-            text: `${cdpStatus ? cdpStatus + '\n' : ''}[Native app] Window: ${uiInfo.window}\nElements (${uiInfo.elements.length}):\n${rows.join('\n')}`,
-          };
-        }
-      }
-    } catch (err) {
-      console.error('[agent] native context error:', err.message);
-    }
-
-    // 4. Window list (fast fallback)
     try {
       if (this.computer && typeof this.computer.listWindows === 'function') {
         const windows = await this.computer.listWindows();
         if (windows && windows.length > 0) {
-          const list = windows.map((w) => `  [${w.ProcessName}] ${w.MainWindowTitle}`).join('\n');
-          console.timeEnd('[agent] gatherContext');
-          return {
-            type: 'windows',
-            text: `${cdpStatus ? cdpStatus + '\n' : ''}[Open windows:]\n${list}\n\nUse native_action run_command to open/focus apps. Use keyboard shortcuts to navigate within apps. Call take_screenshot ONLY if you truly need to see the screen.`,
-          };
+          const list = windows.slice(0, 10).map(w => `  ${w.ProcessName}: ${w.MainWindowTitle}`).join('\n');
+          ctx.browserConnected = false;
+          this._lastContext = ctx;
+          return `[Open windows]\n${list}\n\nThis is a native desktop app. Use computer tool to take a screenshot and interact.`;
         }
       }
     } catch (err) {
       console.error('[agent] window list error:', err.message);
     }
 
-    console.timeEnd('[agent] gatherContext');
-    return {
-      type: 'none',
-      text: `${cdpStatus ? cdpStatus + '\n' : ''}[No context available. Use native_action run_command to open apps, keyboard shortcuts to navigate. Call take_screenshot only if needed.]`,
+    this._lastContext = ctx;
+    return '[Desktop ready. Use computer tool to take a screenshot and interact.]';
+  }
+
+  // =========================================================================
+  // Context hints — tell Claude exactly which tools to use
+  // =========================================================================
+
+  _getContextHints(ctx) {
+    const hints = [];
+
+    if (ctx.browserConnected && ctx.elements && ctx.elements.length > 0) {
+      hints.push('Browser context is available with element details. USE browser_action tools (click_selector, click_text, type) for all browser interactions. Do NOT use computer tool screenshot to read page content — it is already provided above.');
+    }
+
+    if (ctx.browserConnected && (!ctx.elements || ctx.elements.length === 0)) {
+      hints.push('Browser is connected but no elements were found. The page may still be loading. Try browser_action read_page, or use computer tool screenshot to see the screen.');
+    }
+
+    if (!ctx.browserConnected) {
+      hints.push('No browser connection. This is a native desktop app. Use computer tool for screenshots and interaction.');
+    }
+
+    if (ctx.focusedElement) {
+      hints.push(`Currently focused element: ${ctx.focusedElement}. You can type directly without clicking first.`);
+    }
+
+    if (ctx.mainContent) {
+      hints.push('Page content is provided above. Read it directly — do NOT take a screenshot to read text that is already in the context.');
+    }
+
+    return hints.length > 0 ? '\n\n## Context Hints\n' + hints.join('\n') : '';
+  }
+
+  // =========================================================================
+  // Pre-action validation — catch obviously wrong tool choices
+  // =========================================================================
+
+  _validateToolCall(name, input) {
+    const ctx = this._lastContext || {};
+
+    // Don't take screenshots when browser context has content
+    if (name === 'computer' && input.action === 'screenshot' && ctx.browserConnected && ctx.mainContent) {
+      return { valid: false, reason: 'Browser content is already available in context. Use browser_action read_page if you need updated content, or read the context provided. Do not screenshot to read text.' };
+    }
+
+    // Don't use computer click/type when in a browser — use browser_action
+    if (name === 'computer' && ctx.browserConnected && ctx.elements && ctx.elements.length > 0) {
+      if (input.action === 'left_click' || input.action === 'type') {
+        return { valid: false, reason: 'Use browser_action (click_selector, click_text, type) instead of computer tool when controlling a browser page. It is faster and more reliable.' };
+      }
+    }
+
+    return { valid: true };
+  }
+
+  // =========================================================================
+  // Tool error handling — record failures + suggest fixes
+  // =========================================================================
+
+  _handleToolResult(toolName, toolInput, result, context) {
+    const resultText = result.filter(r => r.type === 'text').map(r => r.text).join(' ').toLowerCase();
+    const isError = resultText.includes('failed') ||
+      resultText.includes('error') ||
+      resultText.includes('not found') ||
+      resultText.includes('unable to') ||
+      resultText.includes('timeout') ||
+      resultText.includes('no element') ||
+      resultText.includes('could not') ||
+      resultText.includes('not available') ||
+      resultText.includes('no page available') ||
+      resultText.includes('no browser connection');
+
+    if (isError) {
+      const app = this._detectApp(context);
+      const action = `${toolName}:${toolInput.action || toolInput.command || 'unknown'}`;
+      const errorSnippet = resultText.slice(0, 200);
+      const suggestedFix = this._getSuggestedFix(toolName, toolInput, errorSnippet);
+
+      if (this.memory) {
+        this.memory.recordFailure(app || 'unknown', action, errorSnippet, suggestedFix);
+        console.log(`[memory] Failure: ${action} → ${errorSnippet.slice(0, 80)}`);
+      }
+
+      return { isError: true, suggestedFix };
+    }
+
+    return { isError: false };
+  }
+
+  _getSuggestedFix(toolName, toolInput, error) {
+    if (toolName === 'browser_action') {
+      if (toolInput.action === 'click_selector' && error.includes('not found')) {
+        return 'Try click_text with the visible label text, or read_page to refresh elements';
+      }
+      if (toolInput.action === 'click_text' && error.includes('not found')) {
+        return 'Try read_page to get updated elements, then use click_selector with a CSS selector';
+      }
+      if (toolInput.action === 'type' && error.includes('not found')) {
+        return 'Click the target input field first, then type';
+      }
+      if (error.includes('timeout')) {
+        return 'Page may still be loading. Wait briefly then try again, or check if a popup/modal is blocking';
+      }
+    }
+    if (toolName === 'computer') {
+      if (error.includes('not found')) {
+        return 'Try take_screenshot to see current state, then click by grid cell';
+      }
+    }
+    return 'Try a different approach or ask the user for guidance';
+  }
+
+  // =========================================================================
+  // Recovery hints — injected after failed tool calls
+  // =========================================================================
+
+  _getRecoveryHint(toolName, toolInput, result, context) {
+    if (toolName === 'browser_action' && context.browserConnected) {
+      if (toolInput.action === 'click_selector' || toolInput.action === 'click_text') {
+        const elemPreview = context.elements?.slice(0, 5).map(e => e.text || e.tag).join(', ') || 'none loaded';
+        return `That click failed. Try read_page to refresh the element list — the page may have changed. Then try clicking with a different method (click_text if you used click_selector, or vice versa). Recent elements: ${elemPreview}`;
+      }
+      if (toolInput.action === 'type') {
+        return 'Typing failed. The target element may not be focused. Try clicking the input field first with click_selector or click_text, then type.';
+      }
+    }
+
+    if (toolName === 'computer' && context.browserConnected) {
+      return 'Native action failed, but browser context is available. Try using browser_action instead — it is more reliable for web pages.';
+    }
+
+    if (toolName === 'computer' && toolInput.action === 'screenshot' && context.browserConnected && context.mainContent) {
+      return 'You have browser context with page content and elements. Use browser_action tools instead of screenshot-based interaction.';
+    }
+
+    return 'Last action failed. Try a different approach. If stuck after 2 attempts, tell the user what is blocking you.';
+  }
+
+  // =========================================================================
+  // App detection — URL > title > user text
+  // =========================================================================
+
+  _detectApp(context) {
+    // Priority 1: URL-based detection (most reliable)
+    const url = context?.url || context?.pageUrl || '';
+    const urlMappings = {
+      'mail.google.com': 'gmail', 'gmail.com': 'gmail',
+      'outlook.live.com': 'outlook', 'outlook.office.com': 'outlook',
+      'discord.com': 'discord', 'app.slack.com': 'slack',
+      'docs.google.com': 'google-docs', 'sheets.google.com': 'google-sheets',
+      'github.com': 'github', 'linkedin.com': 'linkedin',
+      'twitter.com': 'twitter', 'x.com': 'twitter',
+      'youtube.com': 'youtube', 'notion.so': 'notion',
+      'reddit.com': 'reddit', 'calendar.google.com': 'google-calendar',
+      'figma.com': 'figma',
     };
+    for (const [domain, app] of Object.entries(urlMappings)) {
+      if (url.includes(domain)) return app;
+    }
+
+    // Priority 2: Window title based detection
+    const title = (context?.windowTitle || context?.title || '').toLowerCase();
+    const titleMappings = {
+      'discord': 'discord', 'slack': 'slack', 'code': 'vscode',
+      'cursor': 'cursor', 'terminal': 'terminal', 'finder': 'finder',
+      'explorer': 'explorer', 'spotify': 'spotify',
+    };
+    for (const [keyword, app] of Object.entries(titleMappings)) {
+      if (title.includes(keyword)) return app;
+    }
+
+    // Priority 3: User message keyword detection
+    const text = (context?.userMessage || '').toLowerCase();
+    const textMappings = {
+      'email': 'gmail', 'mail': 'gmail', 'inbox': 'gmail',
+      'chat': 'discord', 'dm': 'discord', 'message': 'discord',
+      'code': 'vscode', 'editor': 'vscode', 'ide': 'vscode',
+      'browser': 'chrome', 'web': 'chrome',
+      'calendar': 'google-calendar', 'schedule': 'google-calendar',
+      'doc': 'google-docs', 'document': 'google-docs',
+      'sheet': 'google-sheets', 'spreadsheet': 'google-sheets',
+    };
+    for (const [keyword, app] of Object.entries(textMappings)) {
+      if (text.includes(keyword)) return app;
+    }
+
+    return null;
+  }
+
+  // =========================================================================
+  // Auto-verification — check if the task actually completed
+  // =========================================================================
+
+  async _verifyCompletion(task, lastActions, context) {
+    // Only verify if the task involved critical actions
+    const criticalActions = ['click_text', 'click_selector', 'type', 'press_key', 'navigate'];
+    const hadCriticalAction = lastActions.some(a => criticalActions.includes(a.action));
+    if (!hadCriticalAction) return null;
+
+    // Quick read_page to get current state
+    let currentState = null;
+    try {
+      if (context.browserConnected && this.browser) {
+        currentState = await Promise.race([
+          this.browser.getPageContext(),
+          new Promise((_, reject) => setTimeout(() => reject(new Error('timeout')), 2000)),
+        ]);
+      }
+    } catch {
+      return null;
+    }
+    if (!currentState) return null;
+
+    try {
+      const verificationResponse = await this.client.messages.create({
+        model: MODEL_FAST,
+        max_tokens: 200,
+        system: 'You verify whether a task was completed. Given the original task and the current screen state, respond with ONLY a JSON object: {"complete": true/false, "reason": "short explanation"}',
+        messages: [{
+          role: 'user',
+          content: `Original task: "${task}"\n\nCurrent screen state:\nURL: ${currentState.url}\nTitle: ${currentState.title}\nContent: ${currentState.mainContent?.slice(0, 500) || 'N/A'}\nVisible elements: ${currentState.elements?.slice(0, 10).map(e => e.text || e.tag).join(', ')}`,
+        }],
+      });
+
+      const text = verificationResponse.content[0].text.replace(/```json|```/g, '').trim();
+      return JSON.parse(text);
+    } catch {
+      return null;
+    }
   }
 
   // =========================================================================
@@ -432,49 +627,43 @@ class Agent {
   async chat(text) {
     const _chatStart = Date.now();
     console.time('[agent] chat total');
-    this.onProgress({ type: 'status', text: 'Reading screen...' });
+    this.onProgress({ type: 'status', text: 'Reading context...' });
 
-    // Retry CDP connection on every message — if user restarted Chrome with debug flag, we pick it up
+    // Retry CDP connection on every message
     if (this.browser && typeof this.browser.isConnected === 'function' && !this.browser.isConnected()) {
       if (typeof this.browser.connectToChrome === 'function') {
         console.log('[agent] CDP not connected — retrying...');
         const ok = await this.browser.connectToChrome();
-        if (ok) {
-          console.log('[agent] CDP reconnected on retry!');
-        }
+        if (ok) console.log('[agent] CDP reconnected on retry!');
       }
     }
 
     this._currentActions = [];
+    this._chatStartTime = Date.now();
+
     const ctx = await this._gatherContext();
 
-    // Get memory tips for any detected app
-    let memoryTips = '';
+    // Get full memory context
     const detectedApp = this._detectAppFromText(text);
-    if (detectedApp) {
-      memoryTips = this.memory.getTipsForApp(detectedApp);
-    }
+    const memoryContext = this.memory.buildContextForPrompt(detectedApp, text);
 
-    const content = [{ type: 'text', text }];
-
-    if (ctx.type === 'screenshot' && ctx.image) {
-      content.push(ctx.image);
-    } else if (ctx.text) {
-      const contextWithMemory = memoryTips
-        ? `${ctx.text}\n\n${memoryTips}`
-        : ctx.text;
-      content.push({ type: 'text', text: contextWithMemory });
-    }
+    const contextText = memoryContext ? `${ctx}\n\n${memoryContext}` : ctx;
+    const content = [
+      { type: 'text', text },
+      { type: 'text', text: contextText },
+    ];
 
     const historyLenBefore = this.history.length;
     this.history.push({ role: 'user', content });
     this._trimHistory();
     this._resetLoopDetection();
+    this._retryCount = 0;
 
     this.onProgress({ type: 'status', text: 'Thinking...' });
 
     try {
       const result = await this._runLoop();
+      this.showOverlayFn();
       console.timeEnd('[agent] chat total');
       return result;
     } catch (err) {
@@ -500,7 +689,7 @@ class Agent {
 
     while (iterations < MAX_ITERATIONS) {
       iterations++;
-      console.log(`[agent] --- Iteration ${iterations} ---`);
+      console.log(`[agent] --- Iteration ${iterations}/${MAX_ITERATIONS} (model: ${this._currentModel}) ---`);
       console.time(`[agent] iteration-${iterations}`);
 
       console.time(`[agent] API call #${iterations}`);
@@ -508,46 +697,70 @@ class Agent {
       console.timeEnd(`[agent] API call #${iterations}`);
       this.history.push({ role: 'assistant', content: response.content });
 
-      const textParts = response.content
-        .filter((b) => b.type === 'text')
-        .map((b) => b.text);
-
+      const textParts = response.content.filter((b) => b.type === 'text').map((b) => b.text);
       const toolUses = response.content.filter((b) => b.type === 'tool_use');
 
+      // No tool calls → done — verify completion for critical tasks
       if (toolUses.length === 0) {
         this._saveToMemory();
-        return { text: textParts.join('\n') || 'Done.' };
+        const finalText = textParts.join('\n') || 'Done.';
+
+        // Auto-verify if we took critical actions
+        if (this._currentActions.length > 0) {
+          try {
+            const originalMsg = this.history.find(m => m.role === 'user');
+            const originalText = originalMsg?.content?.find?.(c => c.type === 'text')?.text || '';
+            const ctx = this._lastContext || {};
+            const verification = await this._verifyCompletion(originalText, this._currentActions, ctx);
+            if (verification && !verification.complete) {
+              const followUp = `${finalText}\n\n(Note: verification suggests this may not have fully worked: ${verification.reason}. Want me to try again?)`;
+              return { text: followUp };
+            }
+          } catch (err) {
+            console.error('[agent] verification error (non-fatal):', err.message);
+          }
+        }
+
+        return { text: finalText };
       }
 
+      // Filter narration — only kill pure filler
       if (textParts.length > 0) {
         const combined = textParts.join('\n').trim();
-        // Suppress narrations like "Let me try...", "I'll click..." — only forward real content
-        if (combined && !combined.match(/^(let me|i('ll| will)|now i|ok(ay)?[,.]?\s*(let|i)|trying to|sure[,!]?\s*(let|i))/i)) {
+        const isShortFiller = combined.length < 80 &&
+          /^(let me|i('ll| will)|now i|ok(ay)?[,.]?\s|trying to|sure[,!]?\s|i('m| am) going to)/i.test(combined);
+        if (combined && !isShortFiller) {
           this.onProgress({ type: 'text', text: combined });
         }
       }
 
+      // Execute all tool calls
       const toolResults = [];
+      const recoveryHints = [];
       let halted = false;
 
       for (let i = 0; i < toolUses.length; i++) {
         const tu = toolUses[i];
 
-        // Inter-action delay: apps need time to process previous actions
-        if (i > 0 && (tu.name === 'native_action' || toolUses[i - 1].name === 'native_action')) {
-          // Longer delay before key(enter/return) after type() — pasted text needs time to render
-          const prev = toolUses[i - 1];
-          const prevWasType = prev.name === 'native_action' && prev.input?.action === 'type';
-          const thisIsEnter = tu.name === 'native_action' && tu.input?.action === 'key' &&
-            /^(enter|return)$/i.test((tu.input.value || tu.input.target || '').trim());
-          const delay = (prevWasType && thisIsEnter) ? 350 : 150;
-          await new Promise((r) => setTimeout(r, delay));
-        }
+        if (i > 0) await new Promise((r) => setTimeout(r, 50));
 
         this.onProgress({ type: 'status', text: this._toolLabel(tu) });
 
-        const loopCheck = this._detectLoop(tu.name, tu.input);
+        // Pre-action validation
+        const validation = this._validateToolCall(tu.name, tu.input);
+        if (!validation.valid) {
+          console.log(`[tool] REJECTED ${tu.name}:${tu.input?.action || ''} — ${validation.reason}`);
+          toolResults.push({
+            type: 'tool_result',
+            tool_use_id: tu.id,
+            content: [{ type: 'text', text: `[SYSTEM: Tool call rejected. ${validation.reason}]` }],
+            is_error: true,
+          });
+          continue;
+        }
 
+        // Loop detection
+        const loopCheck = this._detectLoop(tu.name, tu.input);
         if (loopCheck.stuck && loopCheck.level === 'critical') {
           toolResults.push({
             type: 'tool_result',
@@ -565,25 +778,27 @@ class Agent {
         console.time(toolTimer);
         const result = await this._executeTool(tu.name, tu.input);
         console.timeEnd(toolTimer);
-        this._currentActions.push({ tool: tu.name, input: tu.input });
+        this._currentActions.push({ tool: tu.name, input: tu.input, action: tu.input?.action });
 
         if (loopCheck.stuck && loopCheck.level === 'warning') {
           result.unshift({ type: 'text', text: loopCheck.message });
         }
 
-        // Detect if tool result contains an error — mark is_error so the model sees it clearly
-        const resultText = result.filter((r) => r.type === 'text').map((r) => r.text).join(' ').toLowerCase();
-        const isToolError = resultText.includes('failed') || resultText.includes('error') ||
-          resultText.includes('could not') || resultText.includes('not found') ||
-          resultText.includes('not available') ||
-          resultText.includes('no browser connection') || resultText.includes('no page available');
+        // Detect + record tool errors, get recovery hints
+        const errorInfo = this._handleToolResult(tu.name, tu.input, result, this._lastContext || {});
 
         toolResults.push({
           type: 'tool_result',
           tool_use_id: tu.id,
           content: result,
-          ...(isToolError ? { is_error: true } : {}),
+          ...(errorInfo.isError ? { is_error: true } : {}),
         });
+
+        // Inject recovery hint after failures (Change 4)
+        if (errorInfo.isError) {
+          const hint = this._getRecoveryHint(tu.name, tu.input, result, this._lastContext || {});
+          recoveryHints.push(hint);
+        }
       }
 
       // Fill in skipped tools after a halt
@@ -598,12 +813,20 @@ class Agent {
         }
       }
 
-      // Log turn summary
       const okCount = toolResults.filter((r) => !r.is_error).length;
       const errCount = toolResults.filter((r) => r.is_error).length;
       console.log(`[agent] Turn ${iterations}: ${toolUses.length} tools called, ${okCount} ok, ${errCount} errors`);
 
       this.history.push({ role: 'user', content: toolResults });
+
+      // Inject recovery hints after failed tool calls (Change 4)
+      if (recoveryHints.length > 0 && !halted) {
+        this.history.push({
+          role: 'user',
+          content: [{ type: 'text', text: `[CONTEXT: ${recoveryHints.join(' ')}]` }],
+        });
+      }
+
       console.timeEnd(`[agent] iteration-${iterations}`);
       this.onProgress({ type: 'status', text: 'Thinking...' });
 
@@ -633,19 +856,15 @@ class Agent {
       if (input.selector) parts.push(`sel=${input.selector.slice(0, 40)}`);
       if (input.text) parts.push(`text="${input.text.slice(0, 30)}"`);
       if (input.key) parts.push(`key=${input.key}`);
-    } else if (name === 'native_action') {
+    } else if (name === 'computer') {
       parts.push(input.action || '?');
-      if (input.target) parts.push(`target="${input.target.slice(0, 30)}"`);
-      if (input.value) parts.push(`value="${input.value.slice(0, 30)}"`);
-      if (input.cell) parts.push(`cell=${input.cell}`);
-      if (input.key) parts.push(`key=${input.key}`);
-      if (input.command) parts.push(`cmd="${input.command.slice(0, 40)}"`);
+      if (input.coordinate) parts.push(`coord=(${input.coordinate.join(',')})`);
+      if (input.text) parts.push(`text="${(input.text || '').slice(0, 30)}"`);
     }
     console.log(`[tool] EXEC ${parts.join(' ')}`);
   }
 
   _logToolResult(name, result) {
-    // Extract first text content from result array
     const firstText = result.find((r) => r.type === 'text');
     const snippet = firstText ? firstText.text.slice(0, 120) : '(no text)';
     const hasError = snippet.toLowerCase().includes('failed') ||
@@ -661,24 +880,23 @@ class Agent {
   async _executeTool(name, input) {
     this._logToolCall(name, input);
     try {
-      // Auto-blur when switching from browser to native actions
-      if (name === 'native_action' && this._lastToolType === 'browser_action') {
+      // Hide overlay before ANY action that touches the desktop/browser
+      if (name !== 'request_confirmation') {
         this.blurOverlayFn();
-        await new Promise((r) => setTimeout(r, 200));
       }
+
+      if (name === 'computer') {
+        return await this._execComputerAction(input);
+      }
+
       this._lastToolType = name;
 
       let result;
       switch (name) {
         case 'browser_action':
-          result = await this._execBrowserAction(input);
-          break;
-        case 'native_action':
-          result = await this._execNativeAction(input);
-          break;
-        case 'take_screenshot':
-          result = await this._execScreenshot();
-          break;
+          return await this._execBrowserAction(input);
+        case 'focus_window':
+          return await this._execFocusWindow(input);
         case 'request_confirmation':
           result = await this._execConfirmation(input);
           break;
@@ -694,7 +912,197 @@ class Agent {
     }
   }
 
-  // --- browser_action ---
+  // =========================================================================
+  // Computer tool (Claude's native computer-use)
+  // =========================================================================
+
+  async _execComputerAction(input) {
+    const { action, coordinate, text, start_coordinate, delta_x, delta_y } = input;
+
+    switch (action) {
+      case 'screenshot': {
+        return await this._captureScreenshot();
+      }
+
+      case 'left_click': {
+        const [px, py] = this._scaleToPhysical(coordinate);
+        console.log(`[click] API(${coordinate[0]}, ${coordinate[1]}) → Physical(${px}, ${py})`);
+        await this.computer.leftClick(px, py);
+        await new Promise((r) => setTimeout(r, 100));
+        return await this._captureScreenshot(false);
+      }
+
+      case 'right_click': {
+        const [px, py] = this._scaleToPhysical(coordinate);
+        await this.computer.rightClick(px, py);
+        await new Promise((r) => setTimeout(r, 100));
+        return await this._captureScreenshot(false);
+      }
+
+      case 'double_click': {
+        const [px, py] = this._scaleToPhysical(coordinate);
+        await this.computer.doubleClick(px, py);
+        await new Promise((r) => setTimeout(r, 100));
+        return await this._captureScreenshot(false);
+      }
+
+      case 'middle_click': {
+        const [px, py] = this._scaleToPhysical(coordinate);
+        await this.computer.middleClick(px, py);
+        await new Promise((r) => setTimeout(r, 100));
+        return await this._captureScreenshot(false);
+      }
+
+      case 'type': {
+        console.log(`[type] "${(text || '').slice(0, 50)}${(text || '').length > 50 ? '...' : ''}"`);
+        await this.computer.type(text);
+        await new Promise((r) => setTimeout(r, 50));
+        return await this._captureScreenshot(false);
+      }
+
+      case 'key': {
+        const normalized = this._normalizeKey(text);
+        console.log(`[key] "${text}" → "${normalized}"`);
+        await this.computer.key(normalized);
+        await new Promise((r) => setTimeout(r, 100));
+        return await this._captureScreenshot(false);
+      }
+
+      case 'scroll': {
+        const [px, py] = coordinate ? this._scaleToPhysical(coordinate) : [
+          Math.round(this.displayConfig.physicalWidth / 2),
+          Math.round(this.displayConfig.physicalHeight / 2),
+        ];
+        const dir = (delta_y || 0) < 0 ? 'up' : 'down';
+        const amount = Math.max(1, Math.abs(delta_y || 3));
+        await this.computer.scroll(px, py, dir, amount);
+        await new Promise((r) => setTimeout(r, 100));
+        return await this._captureScreenshot(false);
+      }
+
+      case 'mouse_move': {
+        const [px, py] = this._scaleToPhysical(coordinate);
+        await this.computer.mouseMove(px, py);
+        return [{ type: 'text', text: `Moved mouse to (${coordinate[0]}, ${coordinate[1]})` }];
+      }
+
+      case 'left_click_drag': {
+        const [sx, sy] = this._scaleToPhysical(start_coordinate);
+        const [ex, ey] = this._scaleToPhysical(coordinate);
+        await this.computer.leftClickDrag(sx, sy, ex, ey);
+        await new Promise((r) => setTimeout(r, 100));
+        return await this._captureScreenshot(false);
+      }
+
+      default:
+        return [{ type: 'text', text: `Unknown computer action: ${action}` }];
+    }
+  }
+
+  // =========================================================================
+  // Screenshot capture
+  // =========================================================================
+
+  async _captureScreenshot(withOCR = true) {
+    const ss = await this.screenshotFn();
+    if (!ss || !ss.ok) {
+      return [{ type: 'text', text: `Screenshot failed: ${ss?.error || 'unknown'}` }];
+    }
+
+    const hash = crypto.createHash('md5').update(ss.data.slice(0, 5000)).digest('hex');
+    if (this._lastScreenshotHash === hash) {
+      this._retryCount++;
+      if (this._retryCount >= 2 && this._currentActions.length > 0) {
+        const lastAction = this._currentActions[this._currentActions.length - 1];
+        const app = this._detectAppFromText(
+          this.history.find(m => m.role === 'user')?.content?.find?.(c => c.type === 'text')?.text || ''
+        );
+        if (app) {
+          this._recordFailure(app,
+            `${lastAction.tool}(${lastAction.input?.action || ''})`,
+            'screen unchanged after action',
+            'try different approach or keyboard shortcut');
+        }
+      }
+    } else {
+      this._retryCount = 0;
+    }
+    this._lastScreenshotHash = hash;
+
+    const imageBlock = {
+      type: 'image',
+      source: {
+        type: 'base64',
+        media_type: ss.mediaType || 'image/jpeg',
+        data: ss.data,
+      },
+    };
+
+    if (withOCR) {
+      try {
+        const buffer = Buffer.from(ss.data, 'base64');
+        const ocrMap = await buildOCRMap(buffer);
+        this._lastOCRMap = ocrMap;
+
+        const entries = Object.values(ocrMap)
+          .filter((e) => e.confidence > 60)
+          .sort((a, b) => b.confidence - a.confidence)
+          .slice(0, 30);
+
+        if (entries.length > 0) {
+          const labels = entries.map((e) =>
+            `"${e.raw}"@(${e.centerX},${e.centerY}) ${Math.round(e.confidence)}%`
+          ).join(', ');
+          return [imageBlock, { type: 'text', text: `[OCR: ${labels}]` }];
+        }
+      } catch (err) {
+        console.error('[agent] OCR failed (non-fatal):', err.message);
+      }
+    }
+
+    return [imageBlock];
+  }
+
+  // =========================================================================
+  // Coordinate scaling
+  // =========================================================================
+
+  _scaleToPhysical(coordinate) {
+    if (!coordinate || coordinate.length < 2) return [0, 0];
+    const px = Math.round(coordinate[0] * this.displayConfig.scaleX);
+    const py = Math.round(coordinate[1] * this.displayConfig.scaleY);
+    return [px, py];
+  }
+
+  _normalizeKey(keyText) {
+    if (!keyText) return '';
+    return keyText.split('+').map((part) => {
+      const trimmed = part.trim();
+      return KEY_NORMALIZE[trimmed] || trimmed.toLowerCase();
+    }).join('+');
+  }
+
+  // =========================================================================
+  // focus_window
+  // =========================================================================
+
+  async _execFocusWindow(input) {
+    if (!this.computer || typeof this.computer.focusWindow !== 'function') {
+      return [{ type: 'text', text: 'Focus window not available (no computer module).' }];
+    }
+    const result = await this.computer.focusWindow(input.title_pattern);
+    if (!result.ok) {
+      return [{ type: 'text', text: `Could not focus window: ${result.error}` }];
+    }
+    await new Promise((r) => setTimeout(r, 300));
+    const screenshot = await this._captureScreenshot(false);
+    screenshot.unshift({ type: 'text', text: `Focused: ${result.process} — "${result.title}"` });
+    return screenshot;
+  }
+
+  // =========================================================================
+  // browser_action (CDP)
+  // =========================================================================
 
   async _execBrowserAction(input) {
     const { action } = input;
@@ -703,25 +1111,20 @@ class Agent {
       return [{ type: 'text', text: 'Browser module not available.' }];
     }
 
-    // Connect-only; never launches or relaunches Chrome.
+    // Auto-connect if needed
     if (typeof this.browser.isConnected === 'function' && !this.browser.isConnected()) {
       if (typeof this.browser.autoConnectOrLaunchChrome === 'function') {
         this.onProgress({ type: 'status', text: 'Connecting to Chrome...' });
         const result = await this.browser.autoConnectOrLaunchChrome();
         if (!result.connected) {
-          console.log(`[browser] CDP connect failed: ${result.message}`);
-          // Try Electron app CDP if Chrome isn't available
-          if (this._activeElectronApp) {
-            const appCtx = await this.browser.getAppPageContext(this._activeElectronApp);
-            if (!appCtx) {
-              console.log(`[browser] Electron CDP also failed for ${this._activeElectronApp}`);
-              return [{ type: 'text', text: `Could not connect to Chrome via CDP. ${result.message}. Make sure Chrome is running.` }];
-            }
-          } else {
-            return [{ type: 'text', text: `Could not connect to Chrome via CDP. ${result.message}. Make sure Chrome is running.` }];
-          }
+          return [{ type: 'text', text: result.message }];
         }
       }
+    }
+
+    // Bring browser to front
+    if (typeof this.browser.bringBrowserToFront === 'function') {
+      await this.browser.bringBrowserToFront();
     }
 
     switch (action) {
@@ -734,30 +1137,43 @@ class Agent {
         }
         const ctx = await this.browser.getPageContext();
         if (ctx) {
-          const elemSummary = ctx.elements.slice(0, 40).map((e) => {
-            const parts = [e.tag];
-            if (e.text) parts.push(`"${e.text.slice(0, 80)}"`);
-            if (e.id) parts.push(`#${e.id}`);
-            if (e.role) parts.push(`role=${e.role}`);
-            return parts.join(' ');
-          }).join('\n');
-          const moreNote = ctx.elements.length > 40 ? `\n(${ctx.elements.length - 40} more — call read_page if needed)` : '';
-          return [{ type: 'text', text: `Navigated to ${input.url}\nURL: ${ctx.url}\nTitle: ${ctx.title}\nElements:\n${elemSummary}${moreNote}` }];
+          const elemSummary = ctx.elements.slice(0, 20).map((e) =>
+            `${e.tag}${e.id ? '#' + e.id : ''} "${(e.text || '').slice(0, 30)}"`
+          ).join('\n');
+          return [{ type: 'text', text: `Navigated to ${input.url}\n"${ctx.title}"\n${elemSummary}` }];
         }
         return [{ type: 'text', text: `Navigated to ${input.url}` }];
       }
 
       case 'read_page': {
         const ctx = await this.browser.getPageContext();
-        if (!ctx) return [{ type: 'text', text: 'Could not read page — no active page found.' }];
+        if (!ctx) return [{ type: 'text', text: 'Could not read page.' }];
+
+        const parts = [`${ctx.url} "${ctx.title}"`];
+
+        if (ctx.mainContent) {
+          parts.push(`\nCONTENT:\n${ctx.mainContent.slice(0, 1500)}`);
+        }
+
+        if (ctx.inputs && ctx.inputs.length > 0) {
+          const inputSummary = ctx.inputs.slice(0, 10).map(inp => {
+            const label = inp.label || inp.placeholder || inp.name || inp.id || 'input';
+            const val = inp.value ? ` = "${inp.value.slice(0, 50)}"` : '';
+            return `  ${inp.tag}[${label}]${val}`;
+          }).join('\n');
+          parts.push(`\nINPUTS:\n${inputSummary}`);
+        }
+
         const elemSummary = ctx.elements.slice(0, 30).map((e) => {
-          const parts = [e.tag];
-          if (e.text) parts.push(`"${(e.text||'').slice(0,40)}"`);
-          if (e.id) parts.push(`#${e.id}`);
-          if (e.type) parts.push(`type=${e.type}`);
-          return parts.join(' ');
+          const p = [e.tag];
+          if (e.text) p.push(`"${(e.text || '').slice(0, 40)}"`);
+          if (e.id) p.push(`#${e.id}`);
+          if (e.type) p.push(`type=${e.type}`);
+          return p.join(' ');
         }).join('\n');
-        return [{ type: 'text', text: `${ctx.url} "${ctx.title}"\n${elemSummary}` }];
+        parts.push(`\nELEMENTS:\n${elemSummary}`);
+
+        return [{ type: 'text', text: parts.join('\n') }];
       }
 
       case 'click_selector': {
@@ -801,14 +1217,14 @@ class Agent {
 
       case 'list_tabs': {
         const tabs = await this.browser.listTabs();
-        if (tabs.length === 0) return [{ type: 'text', text: 'No open tabs found (or not connected to Chrome).' }];
+        if (tabs.length === 0) return [{ type: 'text', text: 'No open tabs found.' }];
         const tabList = tabs.map((t, i) => `  [${i}] ${t.title} — ${t.url.slice(0, 100)}`).join('\n');
-        return [{ type: 'text', text: `Open tabs (${tabs.length}):\n${tabList}\n\nUse switch_tab with a URL or title pattern to switch to a tab.` }];
+        return [{ type: 'text', text: `Open tabs (${tabs.length}):\n${tabList}\n\nUse switch_tab to switch.` }];
       }
 
       case 'switch_tab': {
         const pattern = input.url || input.text || input.value || '';
-        if (!pattern) return [{ type: 'text', text: 'switch_tab requires a url or text pattern (e.g. "discord", "github.com").' }];
+        if (!pattern) return [{ type: 'text', text: 'switch_tab requires a url or text pattern.' }];
         const res = await this.browser.switchToTab(pattern);
         if (!res.ok) return [{ type: 'text', text: `Switch tab failed: ${res.error}` }];
         return [{ type: 'text', text: `Switched to tab: ${res.title} — ${res.url.slice(0, 100)}` }];
@@ -819,320 +1235,9 @@ class Agent {
     }
   }
 
-  // --- native_action ---
-
-  async _execNativeAction(input) {
-    const { action } = input;
-
-    if (!this.computer) {
-      return [{ type: 'text', text: 'Computer module not available.' }];
-    }
-
-    switch (action) {
-      case 'read_screen': {
-        const uiInfo = await this.computer.getUIElements();
-        if (!uiInfo || !uiInfo.elements || uiInfo.elements.length === 0) {
-          const macHint = uiInfo?.source === 'macos-stub'
-            ? '\nOn macOS, UI element enumeration is not yet available. Use take_screenshot with grid cells, or keyboard shortcuts.'
-            : '\nThis app may use custom rendering. Try take_screenshot for grid-based targeting, or use keyboard shortcuts.';
-          return [{ type: 'text', text: `Window: ${uiInfo ? uiInfo.window : 'unknown'}\nNo interactive elements found (source: ${uiInfo?.source || 'unknown'}).${macHint}` }];
-        }
-        const SOURCE_LABELS = { uia: 'UIAutomation', win32: 'Win32 EnumChildWindows', 'macos-stub': 'macOS (limited)' };
-        const source = SOURCE_LABELS[uiInfo.source] || uiInfo.source;
-        const rows = uiInfo.elements.map((e) =>
-          `  [${e.type}] "${e.name}" at (${e.x}, ${e.y}) ${e.w}x${e.h}${e.enabled === false ? ' [DISABLED]' : ''}`
-        );
-        return [{ type: 'text', text: `Window: ${uiInfo.window} (via ${source})\nInteractive elements (${uiInfo.elements.length}):\n${rows.join('\n')}\n\nUse target="element name" in click action to click by name (pixel-perfect). The (x,y) coordinates are element centers.` }];
-      }
-
-      case 'click': {
-        // Hide overlay before clicking so it doesn't intercept the click
-        this.hideOverlayFn();
-        await new Promise((r) => setTimeout(r, 150));
-
-        // Capture pre-click state for verification
-        const preClickTitle = this.computer.getForegroundWindowTitle();
-
-        let clickResult;
-
-        // Priority 1: Grid cell label (from screenshot overlay)
-        if (input.cell && this._lastGridMap) {
-          const resolved = resolveCell(this._lastGridMap, input.cell);
-          if (resolved) {
-            console.log(`[click] Grid cell ${input.cell} → logical (${resolved.x}, ${resolved.y})`);
-            await this.computer.leftClick(resolved.x, resolved.y);
-            await new Promise((r) => setTimeout(r, 100));
-            const postTitle = this.computer.getForegroundWindowTitle();
-            const changed = postTitle !== preClickTitle ? ` Window changed to: "${postTitle}"` : ` Window: "${postTitle}" (unchanged)`;
-            clickResult = [{ type: 'text', text: `Clicked grid cell ${input.cell} at (${resolved.x}, ${resolved.y}).${changed}` }];
-          } else {
-            clickResult = [{ type: 'text', text: `Grid cell "${input.cell}" not found. Valid cells: A1-L8. Take a new screenshot to get fresh grid.` }];
-          }
-        }
-
-        // Priority 2: Target name (UIAutomation element lookup) — before raw coords
-        if (!clickResult && input.target) {
-          const uiInfo = await this.computer.getUIElements();
-          const targetLower = input.target.toLowerCase();
-          let match = (uiInfo.elements || []).find((e) =>
-            e.name && e.name.toLowerCase() === targetLower
-          );
-          if (!match) {
-            match = (uiInfo.elements || []).find((e) =>
-              e.name && e.name.toLowerCase().includes(targetLower)
-            );
-          }
-          if (match) {
-            await this.computer.leftClick(match.x, match.y);
-            await new Promise((r) => setTimeout(r, 100));
-            const postTitle = this.computer.getForegroundWindowTitle();
-            const changed = postTitle !== preClickTitle ? ` Window changed to: "${postTitle}"` : '';
-            clickResult = [{ type: 'text', text: `Clicked "${match.name}" [${match.type}] at (${match.x}, ${match.y}).${changed}` }];
-          } else {
-            const hint = this._lastGridMap
-              ? ' Take a screenshot and use grid cell labels for precise clicking.'
-              : ' Try take_screenshot to see the screen and use grid cell labels.';
-            clickResult = [{ type: 'text', text: `Could not find element matching "${input.target}".${hint} Available elements: ${(uiInfo.elements || []).slice(0, 10).map(e => `"${e.name}" (${e.type})`).join(', ') || 'none detected'}` }];
-          }
-        }
-
-        // Priority 3: Raw coordinates (last resort)
-        if (!clickResult && input.x !== undefined && input.y !== undefined) {
-          console.log(`[click] Raw coordinates (${input.x}, ${input.y})`);
-          await this.computer.leftClick(input.x, input.y);
-          await new Promise((r) => setTimeout(r, 100));
-          const postTitle = this.computer.getForegroundWindowTitle();
-          const changed = postTitle !== preClickTitle ? ` Window changed to: "${postTitle}"` : ` Window: "${postTitle}" (unchanged)`;
-          clickResult = [{ type: 'text', text: `Clicked at (${input.x}, ${input.y}).${changed} NOTE: Raw coordinates are unreliable. Prefer target="name" or cell="F4" from grid.` }];
-        }
-
-        if (!clickResult) {
-          clickResult = [{ type: 'text', text: 'click requires cell (grid label), target (element name), or x/y coordinates.' }];
-        }
-
-        // Re-show overlay after click
-        this.showOverlayFn();
-        return clickResult;
-      }
-
-      case 'type': {
-        // Only use the explicit value from tool input — never clipboard or other sources
-        const val = input.value || input.target || '';
-        if (!val) return [{ type: 'text', text: 'type requires a value.' }];
-        const preTypeTitle = this.computer.getForegroundWindowTitle();
-        await this.computer.type(val);
-
-        // If this looks like a chat message, remind model to send with key(enter)
-        const isChatContext = this._looksLikeChatSend();
-        const sendReminder = isChatContext
-          ? ' [You MUST call key(enter) or key(return) next to send this message. Do not click, scroll, or do anything else before sending.]'
-          : '';
-        return [{ type: 'text', text: `Typed "${val.slice(0, 50)}${val.length > 50 ? '...' : ''}"${sendReminder}` }];
-      }
-
-      case 'key': {
-        const keys = input.value || input.target || input.key || '';
-        if (!keys) return [{ type: 'text', text: 'key requires a value (e.g. "ctrl+c", "enter").' }];
-
-        // GUARD: Block quit-app combos (command+q, ctrl+q, cmd+q) if foreground is Chrome
-        const keysLower = keys.toLowerCase().replace(/\s/g, '');
-        const isQuitCombo = /^(command|cmd|ctrl)\+q$/.test(keysLower);
-        if (isQuitCombo) {
-          const fgTitle = (this.computer.getForegroundWindowTitle() || '').toLowerCase();
-          if (fgTitle.includes('chrome') || fgTitle.includes('google chrome')) {
-            console.log(`[agent] BLOCKED key(${keys}) — would quit Chrome`);
-            return [{ type: 'text', text: 'BLOCKED: The assistant must not quit Chrome for the user. Tell the user to quit Chrome themselves (Cmd+Q) and reopen with: open -na "Google Chrome" --args --remote-debugging-port=9222' }];
-          }
-        }
-
-        try {
-          await this.computer.key(keys);
-          return [{ type: 'text', text: `Pressed ${keys}` }];
-        } catch (keyErr) {
-          console.log(`[agent] key(${keys}) error: ${keyErr.message}`);
-          return [{ type: 'text', text: `Key "${keys}" failed: ${keyErr.message}. To send a message, use key(enter) or key(return) — both work on macOS.` }];
-        }
-      }
-
-      case 'scroll': {
-        const x = input.x || 960;
-        const y = input.y || 540;
-        const dir = input.value || 'down';
-        await this.computer.scroll(x, y, dir, 3);
-        return [{ type: 'text', text: `Scrolled ${dir} at (${x}, ${y})` }];
-      }
-
-      case 'run_command': {
-        const cmd = input.command || input.value || '';
-        if (!cmd) return [{ type: 'text', text: 'run_command requires a command.' }];
-
-        // GUARD: Block commands that launch, restart, or kill Chrome
-        const cmdLower = cmd.toLowerCase();
-        const launchesChrome = (cmdLower.includes('chrome') || cmdLower.includes('google chrome')) &&
-          (cmdLower.includes('open') || cmdLower.includes('start') || cmdLower.includes('remote-debugging') || cmdLower.includes('9222'));
-        const killsChrome = (cmdLower.includes('chrome') || cmdLower.includes('google chrome')) &&
-          (cmdLower.includes('kill') || cmdLower.includes('taskkill') || cmdLower.includes('pkill') || cmdLower.includes('quit'));
-        if (launchesChrome || killsChrome) {
-          console.log(`[agent] BLOCKED run_command — would launch/kill Chrome: ${cmd.slice(0, 80)}`);
-          return [{ type: 'text', text: 'BLOCKED: The assistant must not launch, restart, or kill Chrome. Tell the user to do it themselves: quit Chrome (Cmd+Q), then run in Terminal: open -na "Google Chrome" --args --remote-debugging-port=9222' }];
-        }
-
-        const result = await this.computer.runCommand(cmd);
-        const parts = [];
-        if (result.stdout) parts.push(`stdout: ${result.stdout}`);
-        if (result.stderr) parts.push(`stderr: ${result.stderr}`);
-        if (result.error) parts.push(`error: ${result.error}`);
-        return [{ type: 'text', text: parts.join('\n') || (result.ok ? 'Command executed.' : 'Command failed.') }];
-      }
-
-      case 'focus_window': {
-        const pattern = input.target || input.value || '';
-        if (!pattern) return [{ type: 'text', text: 'focus_window requires a target window title pattern.' }];
-        // Blur overlay first so it doesn't hold foreground
-        this.blurOverlayFn();
-        await new Promise((r) => setTimeout(r, 100));
-        const result = await this.computer.focusWindow(pattern);
-        if (result.ok) {
-          // Extra wait for window to fully activate
-          await new Promise((r) => setTimeout(r, 100));
-
-          // Try CDP connection to the focused app
-          let cdpNote = '';
-          if (this.browser && typeof this.browser.detectCurrentApp === 'function') {
-            try {
-              const detected = await this.browser.detectCurrentApp();
-              if (detected.type === 'cdp' && detected.connection) {
-                this._activeElectronApp = detected.appName;
-                cdpNote = ` [CDP connected to ${detected.appName} — use browser_action for DOM access]`;
-              }
-            } catch { /* CDP connection optional */ }
-          }
-
-          return [{ type: 'text', text: `Focused: ${result.title} (${result.process})${cdpNote}` }];
-        }
-        return [{ type: 'text', text: result.error }];
-      }
-
-      case 'open_app': {
-        const appName = (input.target || input.value || '').toLowerCase().trim();
-        if (!appName) return [{ type: 'text', text: 'open_app requires a target app name.' }];
-
-        // First try focus_window — app might already be running
-        this.blurOverlayFn();
-        await new Promise((r) => setTimeout(r, 100));
-        const focusResult = await this.computer.focusWindow(appName);
-        if (focusResult.ok) {
-          await new Promise((r) => setTimeout(r, 200));
-          return [{ type: 'text', text: `${focusResult.title} is already open — brought to front.` }];
-        }
-
-        // Known app launch paths
-        const path = require('path');
-        const la = process.env.LOCALAPPDATA || '';
-        const APP_PATHS = {
-          discord: path.join(la, 'Discord', 'Update.exe'),
-          spotify: path.join(process.env.APPDATA || '', 'Spotify', 'Spotify.exe'),
-          slack: path.join(la, 'slack', 'slack.exe'),
-          notepad: 'notepad.exe',
-          explorer: 'explorer.exe',
-          chrome: require('./browser').getChromePath ? require('./browser').getChromePath() : 'chrome',
-        };
-
-        // Try known path
-        const knownPath = APP_PATHS[appName];
-        if (knownPath) {
-          const { spawn: sp } = require('child_process');
-          const args = appName === 'discord' ? ['--processStart', 'Discord.exe'] : [];
-          try {
-            const child = sp(knownPath, args, { detached: true, stdio: 'ignore', windowsHide: false });
-            child.unref();
-            child.on('error', () => {});
-          } catch {}
-          await new Promise((r) => setTimeout(r, 2000));
-          // Try to focus the newly opened app
-          const focus2 = await this.computer.focusWindow(appName);
-          return [{ type: 'text', text: focus2.ok ? `Opened ${appName}: ${focus2.title}` : `Launched ${appName} — waiting for it to start.` }];
-        }
-
-        // Fallback: try `start appname`
-        await this.computer.runCommand(`start ${appName}`);
-        await new Promise((r) => setTimeout(r, 1500));
-        const focus3 = await this.computer.focusWindow(appName);
-        return [{ type: 'text', text: focus3.ok ? `Opened ${appName}: ${focus3.title}` : `Tried to open ${appName}.` }];
-      }
-
-      default:
-        return [{ type: 'text', text: `Unknown native_action: ${action}` }];
-    }
-  }
-
-  // --- take_screenshot ---
-
-  async _execScreenshot() {
-    // Hide overlay so it doesn't appear in the screenshot
-    this.hideOverlayFn();
-    await new Promise((r) => setTimeout(r, 200));
-
-    const ss = await this.screenshotFn();
-
-    // Re-show overlay after capture
-    this.showOverlayFn();
-
-    if (ss && ss.ok) {
-      try {
-        // Physical pixel coordinates — screenshot pixels = cursor pixels (1:1)
-        const gridResult = overlayGrid(Buffer.from(ss.data, 'base64'));
-
-        // Fix Retina scaling: grid is built from image pixels (may be 2x physical),
-        // but macOS click APIs expect logical coordinates. Scale down the grid map.
-        const scaleFactor = ss.scaleFactor || 1;
-        if (scaleFactor > 1) {
-          console.log(`[screenshot] Retina detected (scale=${scaleFactor}). Scaling grid coords from physical to logical.`);
-          for (const [, cell] of Object.entries(gridResult.gridMap)) {
-            cell.x = Math.round(cell.x / scaleFactor);
-            cell.y = Math.round(cell.y / scaleFactor);
-            cell.cx = Math.round(cell.cx / scaleFactor);
-            cell.cy = Math.round(cell.cy / scaleFactor);
-            cell.w = Math.round(cell.w / scaleFactor);
-            cell.h = Math.round(cell.h / scaleFactor);
-          }
-        }
-
-        this._lastGridMap = gridResult.gridMap;
-
-        // Log a sample cell for diagnostics
-        const sampleCell = gridResult.gridMap['F4'];
-        if (sampleCell) {
-          console.log(`[screenshot] Grid sample F4: center=(${sampleCell.cx}, ${sampleCell.cy}), size=${sampleCell.w}x${sampleCell.h}`);
-        }
-
-        return [
-          {
-            type: 'image',
-            source: {
-              type: 'base64',
-              media_type: gridResult.mediaType,
-              data: gridResult.annotatedBase64,
-            },
-          },
-          {
-            type: 'text',
-            text: 'Screenshot with grid overlay. Grid cells: columns A-L (left to right), rows 1-8 (top to bottom). Use cell="F4" in native_action click to click the center of cell F4. For sub-cell precision, append -TL, -TR, -BL, -BR (e.g. cell="F4-TL" for top-left quarter).',
-          },
-        ];
-      } catch (gridErr) {
-        console.error('[agent] Grid overlay error, returning raw screenshot:', gridErr.message);
-        this._lastGridMap = null;
-        return [
-          { type: 'image', source: { type: 'base64', media_type: ss.mediaType || 'image/png', data: ss.data } },
-          { type: 'text', text: 'Screenshot (grid overlay failed — use read_screen for element positions instead).' },
-        ];
-      }
-    }
-    return [{ type: 'text', text: 'Screenshot failed: ' + (ss ? ss.error : 'unknown') }];
-  }
-
-  // --- request_confirmation ---
+  // =========================================================================
+  // request_confirmation
+  // =========================================================================
 
   async _execConfirmation(input) {
     this.onProgress({ type: 'status', text: 'Waiting for your confirmation...' });
@@ -1157,12 +1262,13 @@ class Agent {
   _callAPI() {
     this._validateHistory();
 
-    return this.client.messages.create({
-      model: MODEL,
+    return this.client.beta.messages.create({
+      model: this._currentModel,
       max_tokens: MAX_TOKENS,
       system: SYSTEM_PROMPT,
-      tools,
+      tools: this._getTools(),
       messages: this.history,
+      betas: ['computer-use-2025-01-24'],
     });
   }
 
@@ -1172,7 +1278,7 @@ class Agent {
       if (msg.role === 'user' && Array.isArray(msg.content) &&
         msg.content.some((c) => c.type === 'tool_result')) {
         if (i === 0 || this.history[i - 1].role !== 'assistant') {
-          console.error('[agent] Corrupted history detected — orphaned tool_result at index', i, '. Clearing history.');
+          console.error('[agent] Corrupted history — orphaned tool_result at index', i, '. Clearing.');
           this.history = [];
           return;
         }
@@ -1180,7 +1286,7 @@ class Agent {
         const toolUseIds = new Set(prevContent.filter((b) => b.type === 'tool_use').map((b) => b.id));
         const hasOrphan = msg.content.some((c) => c.type === 'tool_result' && !toolUseIds.has(c.tool_use_id));
         if (hasOrphan) {
-          console.error('[agent] Corrupted history — mismatched tool_use_id at index', i, '. Clearing history.');
+          console.error('[agent] Corrupted history — mismatched tool_use_id at index', i, '. Clearing.');
           this.history = [];
           return;
         }
@@ -1195,16 +1301,20 @@ class Agent {
   _trimHistory() {
     if (this.history.length <= MAX_HISTORY) return;
 
-    const earliest = this.history.length - MAX_HISTORY;
-    for (let i = earliest; i < this.history.length; i++) {
-      const msg = this.history[i];
-      if (msg.role === 'user' && Array.isArray(msg.content) &&
-        !msg.content.some((c) => c.type === 'tool_result')) {
-        this.history = this.history.slice(i);
-        return;
-      }
+    // ALWAYS keep the first user message (the original goal/task)
+    const firstUserMsg = this.history.find(m => m.role === 'user');
+
+    // Keep the most recent messages
+    const recentMessages = this.history.slice(-(MAX_HISTORY - 1));
+
+    // If the first user message is already in recent messages, just return recent
+    if (recentMessages.includes(firstUserMsg)) {
+      this.history = recentMessages;
+      return;
     }
-    this.history = this.history.slice(-4);
+
+    // Otherwise prepend the first user message so the agent never forgets the goal
+    this.history = [firstUserMsg, ...recentMessages];
   }
 
   // =========================================================================
@@ -1213,8 +1323,21 @@ class Agent {
 
   _toolLabel(tu) {
     switch (tu.name) {
+      case 'computer': {
+        const a = tu.input?.action || '?';
+        if (a === 'screenshot') return 'Taking screenshot...';
+        if (a === 'left_click') return `Clicking (${tu.input.coordinate?.join(', ')})...`;
+        if (a === 'right_click') return `Right-clicking (${tu.input.coordinate?.join(', ')})...`;
+        if (a === 'double_click') return `Double-clicking (${tu.input.coordinate?.join(', ')})...`;
+        if (a === 'type') return `Typing "${(tu.input.text || '').slice(0, 30)}"...`;
+        if (a === 'key') return `Pressing ${tu.input.text || '?'}...`;
+        if (a === 'scroll') return 'Scrolling...';
+        if (a === 'mouse_move') return 'Moving mouse...';
+        if (a === 'left_click_drag') return 'Dragging...';
+        return `Computer: ${a}...`;
+      }
       case 'browser_action': {
-        const a = tu.input.action || '?';
+        const a = tu.input?.action || '?';
         if (a === 'navigate') return `Navigating to ${(tu.input.url || '').slice(0, 40)}...`;
         if (a === 'read_page') return 'Reading page...';
         if (a === 'click_selector') return `Clicking ${(tu.input.selector || '').slice(0, 30)}...`;
@@ -1223,22 +1346,11 @@ class Agent {
         if (a === 'scroll') return `Scrolling ${tu.input.direction || 'down'}...`;
         if (a === 'press_key') return `Pressing ${tu.input.key || '?'}...`;
         if (a === 'list_tabs') return 'Listing open tabs...';
-        if (a === 'switch_tab') return `Switching to tab matching "${(tu.input.url || tu.input.text || '').slice(0, 30)}"...`;
+        if (a === 'switch_tab') return `Switching tab...`;
         return `Browser: ${a}...`;
       }
-      case 'native_action': {
-        const a = tu.input.action || '?';
-        if (a === 'read_screen') return 'Reading screen elements...';
-        if (a === 'click') return `Clicking ${tu.input.target || `(${tu.input.x}, ${tu.input.y})`}...`;
-        if (a === 'type') return `Typing "${(tu.input.value || '').slice(0, 30)}"...`;
-        if (a === 'key') return `Pressing ${tu.input.value || '?'}...`;
-        if (a === 'scroll') return `Scrolling ${tu.input.value || 'down'}...`;
-        if (a === 'run_command') return `Running: ${(tu.input.command || '').slice(0, 40)}...`;
-        if (a === 'focus_window') return `Focusing ${tu.input.target || tu.input.value || '?'}...`;
-        return `Native: ${a}...`;
-      }
-      case 'take_screenshot':
-        return 'Taking screenshot...';
+      case 'focus_window':
+        return `Focusing ${(tu.input?.title_pattern || '').slice(0, 30)}...`;
       case 'request_confirmation':
         return 'Asking for confirmation...';
       default:
@@ -1249,19 +1361,10 @@ class Agent {
   clearHistory() {
     this.history = [];
     this.toolCallHistory = [];
-  }
-
-  /**
-   * Check if the current conversation looks like a "send message in chat" task.
-   * Used to remind the model to call key(enter) after type().
-   */
-  _looksLikeChatSend() {
-    const firstUserMsg = this.history.find((m) => m.role === 'user');
-    if (!firstUserMsg) return false;
-    const userText = (firstUserMsg.content?.find?.((c) => c.type === 'text')?.text || '').toLowerCase();
-    const chatApps = ['discord', 'slack', 'whatsapp', 'teams', 'chat', 'message'];
-    const sendWords = ['send', 'message', 'type', 'say', 'tell', 'write'];
-    return chatApps.some((app) => userText.includes(app)) && sendWords.some((w) => userText.includes(w));
+    this._currentModel = MODEL_DEFAULT;
+    this._retryCount = 0;
+    this._lastScreenshotHash = null;
+    this._lastContext = null;
   }
 
   _detectAppFromText(text) {
@@ -1278,10 +1381,21 @@ class Agent {
     const userText = firstUserMsg.content?.find?.((c) => c.type === 'text')?.text || '';
     if (!userText) return;
     const app = this._detectAppFromText(userText);
+    const elapsed = this._chatStartTime ? Date.now() - this._chatStartTime : 0;
     try {
-      this.memory.recordSuccess(userText, app, this._currentActions.slice(0, 10));
+      this.memory.recordSuccess(userText, app, this._currentActions.slice(0, 15), elapsed);
+      console.log(`[memory] Saved playbook: "${userText.slice(0, 40)}" → ${this._currentActions.length} actions, ${Math.round(elapsed / 1000)}s`);
     } catch (err) {
       console.error('[agent] memory save error:', err.message);
+    }
+  }
+
+  _recordFailure(app, action, outcome, fix) {
+    try {
+      this.memory.recordFailure(app, action, outcome, fix);
+      console.log(`[memory] Failure recorded: ${app}/${action} → ${outcome}`);
+    } catch (err) {
+      console.error('[agent] failure record error:', err.message);
     }
   }
 }
